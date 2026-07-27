@@ -21,7 +21,7 @@
     "ai": "^6.0.222",
     "drizzle-orm": "^0.45.2",
     "jose": "^6.2.3",
-    "workers-ai-provider": "^3.3.1",
+    "workers-ai-provider": "^4.0.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
