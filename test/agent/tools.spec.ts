@@ -78,7 +78,7 @@ describe("noReplyTool", () => {
     // real tool would halt the loop instead of degrading to a normal reply.
     const out = await noReplyTool.execute?.(
       {},
-      { toolCallId: "call-1", messages: [] }
+      { toolCallId: "call-1", messages: [], context: {} }
     );
     expect(out).toBe(NO_REPLY_IGNORED);
   });

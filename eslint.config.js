@@ -1,5 +1,7 @@
 import tseslint from "typescript-eslint";
 
+import local from "./eslint-rules/index.js";
+
 const LINTED_FILES = ["src/**/*.ts", "test/**/*.ts"];
 
 export default tseslint.config(
@@ -23,7 +25,7 @@ export default tseslint.config(
     // Type-aware pass — enables @deprecated detection without switching the
     // whole config to recommendedTypeChecked and its stricter rule set.
     files: LINTED_FILES,
-    plugins: { "@typescript-eslint": tseslint.plugin },
+    plugins: { "@typescript-eslint": tseslint.plugin, local },
     languageOptions: {
       parser: tseslint.parser,
       parserOptions: {
@@ -32,7 +34,9 @@ export default tseslint.config(
       }
     },
     rules: {
-      "@typescript-eslint/no-deprecated": "error"
+      "@typescript-eslint/no-deprecated": "error",
+      // Covers the object-literal blind spot in the rule above.
+      "local/no-deprecated-object-properties": "error"
     }
   },
   {

@@ -1,11 +1,12 @@
 import type {
   FinishReason,
+  LanguageModel,
   PrepareStepFunction,
   StepResult,
   StopCondition,
   ToolSet
 } from "ai";
-import { generateText, stepCountIs } from "ai";
+import { generateText, isStepCount } from "ai";
 import type { ModelPair } from "./model";
 import { MAX_STEPS } from "@/config";
 import {
@@ -101,7 +102,7 @@ function isIntermediateStep(step: { finishReason: FinishReason }): boolean {
 }
 
 /**
- * Returns a fresh `onStepFinish` callback for one `generateText` attempt.
+ * Returns a fresh `onStepEnd` callback for one `generateText` attempt.
  * Fires `onContent` for each intermediate step (text that accompanies tool
  * calls); the final step is skipped because its text is the return value.
  * A fresh handler per attempt resets the 0-based `stepIndex` counter so a
@@ -117,7 +118,7 @@ function buildIntermediateContentHandler(
     // A step that calls `no_reply` ends the turn with no reply, so text the model
     // wrote alongside it must not leak out as a `working` push (which would also
     // mark us as having spoken, via the caller's `repliedAny` tracker). This is
-    // the only place it can be caught: the SDK fires `onStepFinish` *before* it
+    // the only place it can be caught: the SDK fires `onStepEnd` *before* it
     // evaluates `stopWhen`. When the call is instead ignored (we've already
     // spoken), dropping that one intermediate message is harmless.
     if (stepCallsNoReply(step)) return;
@@ -157,7 +158,7 @@ export async function runTurn(args: RunTurnArgs): Promise<TurnOutcome> {
   try {
     await session.appendMessage(userSessionMessage(text));
     const history = await session.getHistory();
-    const system = (await session.refreshSystemPrompt()) + systemSuffix;
+    const instructions = (await session.refreshSystemPrompt()) + systemSuffix;
     const tools = { ...(await session.tools()), ...extraTools };
     const withoutNoReply = Object.keys(tools).filter(
       (name) => name !== NO_REPLY_TOOL_NAME
@@ -178,51 +179,56 @@ export async function runTurn(args: RunTurnArgs): Promise<TurnOutcome> {
 
     // Stop as soon as the agent declines — otherwise the SDK would feed the
     // (meaningless) `no_reply` result back and spend another step. The two
-    // conditions are OR'd: `stepCountIs` caps the loop, `isNoReplyTurn` ends it on
+    // conditions are OR'd: `isStepCount` caps the loop, `isNoReplyTurn` ends it on
     // a `no_reply` call we haven't disqualified. Not `hasToolCall("no_reply")`,
     // which would also stop on a `no_reply` call we mean to ignore (after the
     // agent has already spoken).
     const stopWhen: Array<StopCondition<ToolSet>> = [
-      stepCountIs(MAX_STEPS),
+      isStepCount(MAX_STEPS),
       ({ steps }) => isNoReplyTurn(repliedAny, steps)
     ];
 
     // Offer `no_reply` (and the guidance explaining it) on every step until the
     // agent has spoken; withdraw both once it has. This lets the agent decline
     // late (look something up, then conclude there's nothing to add) while never
-    // going silent after streaming content. (Omitting a field here falls back to
-    // the outer `generateArgs` value.)
+    // going silent after streaming content.
+    //
+    // Both branches state `instructions` outright. Since AI SDK 7 a `prepareStep`
+    // instruction override *carries forward* to later steps until another
+    // override replaces it — omitting the field no longer falls back to the
+    // top-level value, so the withdrawing branch has to name the un-suffixed
+    // prompt explicitly or the guidance would linger after the tool is gone.
     const prepareStep: PrepareStepFunction<ToolSet> = () =>
       repliedAny
-        ? { activeTools: withoutNoReply }
-        : { system: system + NO_REPLY_GUIDANCE };
+        ? { activeTools: withoutNoReply, instructions }
+        : { instructions: instructions + NO_REPLY_GUIDANCE };
 
-    const generateArgs = {
-      system,
-      messages: toModelMessages(history),
-      tools,
-      stopWhen,
-      prepareStep,
-      // We do our own primary → fallback recovery below, so disable the SDK's
-      // per-model exponential-backoff retries — they'd only add latency on a
-      // hard failure and duplicate our fallback.
-      maxRetries: 0
-    };
-
-    // Stream each intermediate content message (text on a step that also makes
-    // tool calls) as it finishes. The final step (`stop`/`length`) is the reply
-    // and is delivered via the return value, not here. Each attempt gets a fresh
-    // handler so the 0-based stepIndex counter resets; a primary→fallback re-run
-    // reuses the same index per position and the gateway dedupes by id.
-    let result: Awaited<ReturnType<typeof generateText>>;
-    try {
-      result = await generateText({
-        model: models.primary(),
-        ...generateArgs,
-        onStepFinish: tracked
+    // One attempt against one model. Built per call rather than shared so each
+    // attempt gets a fresh `onStepEnd` handler: the 0-based stepIndex counter
+    // resets, a primary→fallback re-run reuses the same index per position, and
+    // the gateway dedupes by id. Intermediate content (text on a step that also
+    // makes tool calls) is streamed as each step finishes; the final step
+    // (`stop`/`length`) is the reply and is delivered via the return value.
+    const attempt = (model: LanguageModel) =>
+      generateText({
+        model,
+        instructions,
+        messages: toModelMessages(history),
+        tools,
+        stopWhen,
+        prepareStep,
+        // We do our own primary → fallback recovery below, so disable the SDK's
+        // per-model exponential-backoff retries — they'd only add latency on a
+        // hard failure and duplicate our fallback.
+        maxRetries: 0,
+        onStepEnd: tracked
           ? buildIntermediateContentHandler(tracked)
           : undefined
       });
+
+    let result: Awaited<ReturnType<typeof attempt>>;
+    try {
+      result = await attempt(models.primary());
     } catch (primaryErr) {
       // The fallback re-runs the whole turn, but `repliedAny` is turn-level and
       // survives the re-run: if the primary already streamed a `working` push,
@@ -234,13 +240,7 @@ export async function runTurn(args: RunTurnArgs): Promise<TurnOutcome> {
         { model: modelId, error: String(primaryErr) }
       );
       modelId = models.fallbackId();
-      result = await generateText({
-        model: models.fallback(),
-        ...generateArgs,
-        onStepFinish: tracked
-          ? buildIntermediateContentHandler(tracked)
-          : undefined
-      });
+      result = await attempt(models.fallback());
     }
 
     // Before the empty-text check below, which a no-reply turn would otherwise
