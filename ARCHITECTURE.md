@@ -17,23 +17,24 @@ sequenceDiagram
     Gateway->>Gateway: verify card JWS + PIN kid/jku (TOFU)
 
     Note over Admin,Agent: Each call — "B knows A is really A", then async accept + notify
-    Gateway->>Agent: POST /a2a message/send (Bearer gateway JWT, pushNotificationConfig{url,token})
+    Gateway->>Agent: POST /a2a SendMessage (A2A-Version: 1.0, Bearer gateway JWT,<br/>configuration.taskPushNotificationConfig{url,token})
     Agent->>Gateway: GET /.well-known/jwks.json (gateway public JWKS)
     Gateway-->>Agent: gateway public JWKS
     Agent->>Agent: verify JWT (sig + iss + aud + exp)
     Agent->>Agent: record submitted Task (DO) + start NotifyTaskWorkflow
     Agent-->>Gateway: submitted Task (the accept — returns immediately)
     Note over Agent: workflow: converse() over the caller's Session (out of band)
-    Agent->>Gateway: POST pushNotificationConfig.url (/a2a/notifications)<br/>x-a2a-notification-token + Bearer(card-key JWT), body = completed Task<br/>(no status.message when the agent declines to reply)
+    Agent->>Gateway: POST taskPushNotificationConfig.url (/a2a/notifications)<br/>x-a2a-notification-token + Bearer(card-key JWT), body = StreamResponse{task: completed Task}<br/>(no status.message when the agent declines to reply)
     Gateway->>Gateway: verify token row + callback JWT (pinned card key), post reply to Slack (nothing to post when it declined)
 ```
 
 This agent therefore does three things:
 
 1. **Serves a signed AgentCard** at `/.well-known/agent-card.json`. The card is
-   signed with a detached-payload EdDSA flattened JWS over its **canonical JSON**
-   (see [`src/a2a/canonical.ts`](src/a2a/canonical.ts)). The gateway verifies this and
-   pins the signing key's `kid` + `jku` on first registration (Trust-On-First-Use).
+   signed with a detached-payload EdDSA flattened JWS over the SDK's **JCS
+   (RFC 8785) canonicalization** of the card (see [Card signing](#card-signing)).
+   The gateway verifies this and pins the signing key's `kid` + `jku` on first
+   registration (Trust-On-First-Use).
 2. **Publishes its card-signing public JWKS** at `/.well-known/jwks.json` (the
    card's `jku`), so the gateway can resolve the signing key.
 3. **Verifies the gateway identity JWT** on every JSON-RPC call, resolving the
@@ -122,24 +123,25 @@ Task as the accept (see **Async task delivery** below). The DO backs a
 ## Async task delivery (accept + notify)
 
 The gateway dispatches remote agents **asynchronously** (A2A push notifications,
-spec §13.2): it never blocks on generation. A `message/send` carries a
-`configuration.pushNotificationConfig` (`{ url, token }` — the gateway's
-`/a2a/notifications` webhook + a per-task validation token), the agent must
-**accept immediately** with a `submitted`/`working` Task, and the reply is
-delivered later by POSTing the terminal Task back to that webhook. A synchronous
-`Message` reply from a remote agent is a protocol violation.
+spec §13.2): it never blocks on generation. A `SendMessage` carries a
+`configuration.taskPushNotificationConfig` (`{ url, token }` — the gateway's
+`/a2a/notifications` webhook + a per-task validation token) and
+`returnImmediately: true`, the agent must **accept immediately** with a
+`submitted`/`working` Task, and the reply is delivered later by POSTing the
+terminal Task back to that webhook. A synchronous `Message` reply from a remote
+agent is a protocol violation.
 
 This agent implements that contract in three moving parts:
 
-- **Accept (Worker).** [`src/index.ts`](src/index.ts) rejects a `message/send`
-  without a `pushNotificationConfig` (JSON-RPC `-32602` — this agent is
+- **Accept (Worker).** [`src/index.ts`](src/index.ts) rejects a `SendMessage`
+  without a `taskPushNotificationConfig` (JSON-RPC `-32602` — this agent is
   async-only), then the [`A2AExecutor`](src/a2a/executor.ts) records a `submitted`
   Task via the DO (`beginTask`, idempotent on the gateway's `messageId`), starts a
   [`NotifyTaskWorkflow`](src/workflows/notify-task.ts) whose instance id is derived
   from that `messageId`, and publishes the Task as the accept — all in well under
   the gateway's 30s accept timeout. Task state persists in the DO
   ([`src/a2a/task-store.ts`](src/a2a/task-store.ts) backs the a2a-js `TaskStore`),
-  so `tasks/get` works across the accept→callback gap. Rows are retained for 30 days;
+  so `GetTask` / `ListTasks` work across the accept→callback gap. Rows are retained for 30 days;
   `ProactiveAgent.cleanupOldTasks` runs as a weekly cron (Sunday 01:00 UTC) via the
   Agents SDK `this.schedule` API, registered idempotently in `onStart`.
 - **Generate + deliver (Workflow).**
@@ -157,21 +159,38 @@ This agent implements that contract in three moving parts:
 - **Callback auth (`src/a2a/notify.ts`).** The callback is authenticated exactly
   like the AgentCard: a short-lived EdDSA JWT signed by `A2A_SIGNING_KEY` whose
   protected-header `kid`+`jku` **equal the card's** (the gateway pinned those at
-  registration), with `aud` = the webhook URL. The completed Task carries the
-  reply in `status.message` (where the gateway's `extractText` reads it). Still
-  zero shared secrets — the gateway verifies against this agent's public JWKS.
+  registration), with `aud` = the webhook URL. The body is the v1.0
+  `StreamResponse` envelope (`{ task: … }`, content type `application/a2a+json`)
+  built by the SDK's `V1PushNotificationSerializer` — v0.3 POSTed a bare `Task`.
+  The completed Task carries the reply in `status.message`, where the gateway
+  reads it. Still zero shared secrets — the gateway verifies against this
+  agent's public JWKS.
 
-## Canonical JSON (must match the gateway)
+## Card signing
 
-The card signature is computed over a deterministic serialization:
+A2A v1.0 standardized agent-card signing, so the canonicalization is no longer a
+gateway-mirrored local scheme: it is the SDK's `canonicalizeAgentCard` — a JCS
+(RFC 8785) canonicalization of the card's **protobuf-JSON encoding** with
+`signatures` removed — under a flattened JWS whose protected header carries
+`alg`, `kid`, `typ` and `jku`. [`src/a2a/card.ts`](src/a2a/card.ts) signs with the
+SDK's `generateAgentCardSignature`; the gateway verifies with the matching
+`verifyAgentCardSignature`. `test/a2a/card.spec.ts` runs that verifier against a
+freshly signed card, so the contract is checked here rather than only in
+integration.
 
-- object keys sorted recursively (ascending),
-- `JSON.stringify` with no insignificant whitespace,
-- the `signatures` field excluded,
-- payload bytes = UTF-8, base64url (no padding) for the JWS.
+Two things the signer must get right, both enforced by tests:
 
-[`src/a2a/canonical.ts`](src/a2a/canonical.ts) is a byte-for-byte copy of the gateway's
-[`src/a2a/card-verify.ts`](https://github.com/Looping-AI/looping-gateway/blob/main/src/a2a/card-verify.ts) canonicalizer. **If you change one, change both.**
+- **Sign the wire form, not the in-memory object.** The verifier canonicalizes
+  the protobuf-JSON encoding, so `signCard` encodes with `AgentCard.toJSON`
+  first. (Never `toJSON(fromJSON(card))` on an in-memory card — `fromJSON` reads
+  the _wire_ spelling of a oneof and silently drops `$case`-tagged fields.)
+- **The served card carries no `securitySchemes`.** `SecurityScheme` is the
+  card's only protobuf oneof, and the SDK's verifier runs `fromJSON` over
+  whatever object it is handed — so a verifier that decoded the fetched card
+  first (looping-gateway's `card-verify.ts` does) decodes it twice and drops the
+  schemes before canonicalizing, and no signature can ever match. Omitting them
+  makes the served document a fixed point under repeated decoding, so the
+  signature covers all of it regardless of how a verifier normalizes.
 
 ## Environment
 
@@ -196,10 +215,9 @@ The card signature is computed over a deterministic serialization:
 | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`src/index.ts`](src/index.ts)                                       | Worker entry: card / JWKS; verifies JWT, then runs the A2A JSON-RPC server dispatching into the caller's DO.                                    |
 | [`src/a2a/card.ts`](src/a2a/card.ts)                                 | Build + sign the AgentCard; derive public JWKS; parse signing key.                                                                              |
-| [`src/a2a/canonical.ts`](src/a2a/canonical.ts)                       | Canonical JSON contract (mirrors the gateway).                                                                                                  |
 | [`src/a2a/verify.ts`](src/a2a/verify.ts)                             | Verify the gateway identity JWT.                                                                                                                |
 | [`src/proactive-agent/index.ts`](src/proactive-agent/index.ts)       | `ProactiveAgent` DO — owns the caller's Session (`converse()`) + durable async task state (`beginTask`, …).                                     |
-| [`src/a2a/task.ts`](src/a2a/task.ts)                                 | `PlainTask` — SDK `Task` minus `unknown` extension `metadata`, so DO-RPC `Task` returns don't collapse to `never`.                              |
+| [`src/a2a/task.ts`](src/a2a/task.ts)                                 | `PlainTask` & co. — the SDK task types narrowed for the DO RPC boundary; `taskStateLabel`.                                                      |
 | [`src/agent/session.ts`](src/agent/session.ts)                       | The continuous Session (soul + memory + compaction).                                                                                            |
 | [`src/a2a/executor.ts`](src/a2a/executor.ts)                         | `A2AExecutor` — accepts a turn (submitted Task) and starts the notify workflow.                                                                 |
 | [`src/a2a/task-store.ts`](src/a2a/task-store.ts)                     | `DurableTaskStore` — DO-backed a2a-js `TaskStore` (durable task state across accept→callback).                                                  |
@@ -210,7 +228,8 @@ The card signature is computed over a deterministic serialization:
 | [`src/agent/prompt.ts`](src/agent/prompt.ts)                         | Soul (identity + rules) + per-request caller context + `NO_REPLY_GUIDANCE` (until the agent has spoken).                                        |
 | [`src/agent/tools.ts`](src/agent/tools.ts)                           | `browser_*`, the gated `recall` tool, and the ungated `no_reply` tool (pure handlers + AI-SDK wiring).                                          |
 | [`src/agent/recall.ts`](src/agent/recall.ts)                         | Episodic recall: embed + upsert compacted-away messages to Vectorize; semantic search.                                                          |
-| [`src/a2a/inbound.ts`](src/a2a/inbound.ts)                           | Inbound A2A message → text (`textOf`) — the one place touching the `@a2a-js/sdk` message shape.                                                 |
+| [`src/a2a/parts.ts`](src/a2a/parts.ts)                               | v1.0 part/message constructors + readers (`textPart`, `partsText`, `textOf`) — the one place touching the `@a2a-js/sdk` message shape.          |
+| [`src/a2a/context.ts`](src/a2a/context.ts)                           | `ServerCallContext` bridge for `fetch` (the v1.0 handler requires one) + the verified caller as its `User`.                                     |
 | [`src/agent/history.ts`](src/agent/history.ts)                       | `<turn>` provenance parsing + Session-history message glue (no A2A types).                                                                      |
 | [`src/config.ts`](src/config.ts)                                     | Model ids, AI Gateway slug, loop bound, Session/compaction tuning.                                                                              |
 | [`src/proactive-agent/manifest.ts`](src/proactive-agent/manifest.ts) | AgentCard identity + advertised skills.                                                                                                         |

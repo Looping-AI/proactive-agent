@@ -1,9 +1,10 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { env } from "cloudflare:workers";
 import worker from "@/index";
-import type { Task } from "@a2a-js/sdk";
+import { AgentCard, ListTasksResponse, Task, TaskState } from "@a2a-js/sdk";
 import type { ProactiveAgent } from "@/proactive-agent";
 import { buildSubmittedTask } from "@/a2a/notify";
+import type { PlainTask } from "@/a2a/task";
 import type { GatewayIdentity } from "@/a2a/verify";
 import {
   GATEWAY_ORIGIN,
@@ -11,14 +12,18 @@ import {
   TEST_AGENT_PRIVATE_JWK
 } from "./fixtures";
 import { makeGatewayToken } from "./helpers/auth";
-
-const PUSH_URL = `${GATEWAY_ORIGIN}/a2a/notifications`;
-const PUSH_TOKEN = "push-token-abc";
+import {
+  A2A_VERSION_HEADERS,
+  cancelBody,
+  pushConfig,
+  rpc,
+  sendBody
+} from "./helpers/a2a";
 
 // Stub env for tests that only need config vars (auth/card/jwks paths) and
 // do not exercise ProactiveAgent routing — ProactiveAgent is left undefined.
-// Tests that go through message/send (which enqueues a Workflow and calls
-// getAgent) or tasks/cancel (which spies on env.ProactiveAgent.get) pass
+// Tests that go through SendMessage (which enqueues a Workflow and calls
+// getAgent) or CancelTask (which spies on env.ProactiveAgent.get) pass
 // the real miniflare `env` instead so the DO binding is live.
 const TEST_ENV: Env = {
   A2A_SIGNING_KEY: JSON.stringify(TEST_AGENT_PRIVATE_JWK),
@@ -44,55 +49,12 @@ async function req(
   );
 }
 
-/** A `message/send` JSON-RPC body carrying `text` (with or without a push config). */
-function sendBody(
-  text: string,
-  opts: {
-    push?: boolean;
-    method?: string;
-    pushConfig?: { url?: string; token?: string };
-  } = {}
-) {
-  const { push = true, method = "message/send", pushConfig } = opts;
-  const resolvedPushConfig = pushConfig ?? { url: PUSH_URL, token: PUSH_TOKEN };
-  return {
-    jsonrpc: "2.0",
-    id: "1",
-    method,
-    params: {
-      message: {
-        messageId: "msg-test-1",
-        role: "user",
-        kind: "message",
-        parts: [{ kind: "text", text }],
-        contextId: "ctx-1"
-      },
-      ...(push
-        ? {
-            configuration: {
-              pushNotificationConfig: resolvedPushConfig
-            }
-          }
-        : {})
-    }
-  };
-}
-
-/** A `tasks/cancel` JSON-RPC body for `taskId`. */
-function cancelBody(taskId: string) {
-  return {
-    jsonrpc: "2.0",
-    id: "1",
-    method: "tasks/cancel",
-    params: { id: taskId }
-  };
-}
-
 /** POST a JSON-RPC body with a valid gateway token for `identity`. */
 async function postRpc(
   body: unknown,
   identity: Partial<GatewayIdentity>,
-  workerEnv: Env = env
+  workerEnv: Env = env,
+  headers: Record<string, string> = A2A_VERSION_HEADERS
 ) {
   const token = await makeGatewayToken({ audience: AGENT_ORIGIN, identity });
   return req(
@@ -102,11 +64,26 @@ async function postRpc(
       body: JSON.stringify(body),
       headers: {
         "content-type": "application/json",
-        authorization: `Bearer ${token}`
+        authorization: `Bearer ${token}`,
+        ...headers
       }
     },
     workerEnv
   );
+}
+
+/** The `task` payload of a `SendMessage`/`CancelTask` success envelope. */
+async function resultTask(res: Response): Promise<Task> {
+  const body = await res.json<{ result: unknown }>();
+  const result = body.result as { task?: unknown };
+  // `SendMessage` wraps its result in the response oneof; `CancelTask` returns
+  // the Task directly.
+  return Task.fromJSON(result.task ?? result);
+}
+
+async function rpcError(res: Response) {
+  const body = await res.json<{ error?: { code: number; message: string } }>();
+  return body.error;
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -138,13 +115,21 @@ describe("GET /.well-known/agent-card.json", () => {
 
   it("returns a signed card with agent name and signatures array", async () => {
     const res = await req("GET", "/.well-known/agent-card.json");
-    const body = await res.json<{
-      name: string;
-      signatures: unknown[];
-    }>();
+    const body = await res.json<{ name: string; signatures: unknown[] }>();
     expect(body.name).toBeTruthy();
     expect(Array.isArray(body.signatures)).toBe(true);
     expect(body.signatures.length).toBeGreaterThan(0);
+  });
+
+  it("serves a card a v1.0 client can decode, advertising the JSONRPC interface", async () => {
+    const res = await req("GET", "/.well-known/agent-card.json");
+    // Decode the way a client's card resolver does, not by casting.
+    const card = AgentCard.fromJSON(await res.json());
+    expect(card.supportedInterfaces[0]).toMatchObject({
+      url: `${AGENT_ORIGIN}/a2a`,
+      protocolBinding: "JSONRPC",
+      protocolVersion: "1.0"
+    });
   });
 });
 
@@ -194,7 +179,20 @@ describe("POST /a2a", () => {
     expect(res.status).toBe(400);
   });
 
-  it("accepts a message/send with a pushNotificationConfig: records a submitted Task and starts the notify workflow", async () => {
+  it("rejects a caller that does not send the A2A-Version header (v1.0-only card)", async () => {
+    // The SDK reads an absent header as `0.3`, which this card doesn't
+    // advertise — a legacy caller must be told so, not silently mis-served.
+    const res = await postRpc(
+      sendBody("hi"),
+      { key: "custom:1:ada" },
+      TEST_ENV,
+      {}
+    );
+    expect(res.status).toBe(200);
+    expect((await rpcError(res))?.code).toBe(-32009);
+  });
+
+  it("accepts a SendMessage with a push config: records a submitted Task and starts the notify workflow", async () => {
     const identity = {
       key: "custom:1:ada",
       name: "Ada",
@@ -206,71 +204,106 @@ describe("POST /a2a", () => {
     const res = await postRpc(sendBody("Hello from test!"), identity);
 
     expect(res.status).toBe(200);
-    const body = await res.json<{
-      result: { kind: string; id: string; status: { state: string } };
-    }>();
     // The accept ack is a *submitted Task*, not a Message.
-    expect(body.result.kind).toBe("task");
-    expect(body.result.status.state).toBe("submitted");
-    expect(body.result.id.length).toBeGreaterThan(0);
+    const task = await resultTask(res);
+    expect(task.status?.state).toBe(TaskState.TASK_STATE_SUBMITTED);
+    expect(task.id.length).toBeGreaterThan(0);
   });
 
-  it("rejects a message/send without a pushNotificationConfig (async-only)", async () => {
+  it("rejects a SendMessage without a push config (async-only)", async () => {
     const res = await postRpc(
-      sendBody("hi", { push: false }),
+      sendBody("hi", { push: null }),
       { key: "custom:1:ada" },
       TEST_ENV
     );
     expect(res.status).toBe(200);
-    const body = await res.json<{ error?: { code: number } }>();
-    expect(body.error?.code).toBe(-32602);
+    expect((await rpcError(res))?.code).toBe(-32602);
   });
 
-  it("rejects a message/send with a pushNotificationConfig missing the token", async () => {
+  it("rejects a SendMessage with a push config missing the token", async () => {
     const res = await postRpc(
-      sendBody("hi", { pushConfig: { url: PUSH_URL } }),
+      sendBody("hi", { push: pushConfig({ token: "" }) }),
       { key: "custom:1:ada" },
       TEST_ENV
     );
     expect(res.status).toBe(200);
-    const body = await res.json<{
-      error?: { code: number; message: string };
-    }>();
-    expect(body.error?.code).toBe(-32602);
-    expect(body.error?.message).toMatch(/token/);
+    const error = await rpcError(res);
+    expect(error?.code).toBe(-32602);
+    expect(error?.message).toMatch(/token/);
   });
 
-  it("rejects a message/send with a malformed pushNotificationConfig url", async () => {
+  it("rejects a SendMessage with a malformed push config url", async () => {
     const res = await postRpc(
-      sendBody("hi", { pushConfig: { url: "not-a-url", token: PUSH_TOKEN } }),
+      sendBody("hi", { push: pushConfig({ url: "not-a-url" }) }),
       { key: "custom:1:ada" },
       TEST_ENV
     );
     expect(res.status).toBe(200);
-    const body = await res.json<{
-      error?: { code: number; message: string };
-    }>();
-    expect(body.error?.code).toBe(-32602);
-    expect(body.error?.message).toMatch(/not a valid URL/);
+    const error = await rpcError(res);
+    expect(error?.code).toBe(-32602);
+    expect(error?.message).toMatch(/not a valid URL/);
   });
 
   it("rejects a streaming method with an unsupported-operation JSON-RPC error", async () => {
     // The card advertises `streaming: false`, so the a2a-js handler rejects
-    // `message/stream` up front with a JSON-RPC error (HTTP 200, code -32004).
+    // `SendStreamingMessage` up front with a JSON-RPC error (HTTP 200, -32004).
     const res = await postRpc(
-      sendBody("hi", { method: "message/stream" }),
+      sendBody("hi", { method: "SendStreamingMessage" }),
       { key: "custom:1:ada" },
       TEST_ENV
     );
     expect(res.status).toBe(200);
-    const body = await res.json<{ error?: { code: number } }>();
-    expect(body.error?.code).toBe(-32004);
+    expect((await rpcError(res))?.code).toBe(-32004);
   });
 
-  it("tasks/cancel — publishes a canceled Task for a known taskId", async () => {
+  it("ListTasks — pages this caller's tasks through the durable store (new in v1.0)", async () => {
+    const identity = { key: "custom:1:lister", name: "Ada", kind: "custom" };
+    const contextId = "ctx-list-1";
+
+    // Two accepted turns in the same context, then list them back.
+    for (const n of [1, 2]) {
+      const accept = await postRpc(
+        sendBody(`turn ${n}`, { messageId: `msg-list-${n}`, contextId }),
+        identity
+      );
+      expect(accept.status).toBe(200);
+    }
+
+    const res = await postRpc(
+      rpc("ListTasks", { contextId, pageSize: 1 }),
+      identity
+    );
+    expect(res.status).toBe(200);
+    const page = ListTasksResponse.fromJSON(
+      (await res.json<{ result: unknown }>()).result
+    );
+    expect(page.totalSize).toBe(2);
+    expect(page.tasks).toHaveLength(1);
+    expect(page.pageSize).toBe(1);
+    // A second page exists, so the cursor is handed back.
+    expect(page.nextPageToken).not.toBe("");
+
+    const next = await postRpc(
+      rpc("ListTasks", {
+        contextId,
+        pageSize: 1,
+        pageToken: page.nextPageToken
+      }),
+      identity
+    );
+    const secondPage = ListTasksResponse.fromJSON(
+      (await next.json<{ result: unknown }>()).result
+    );
+    expect(secondPage.tasks).toHaveLength(1);
+    expect(secondPage.tasks[0].id).not.toBe(page.tasks[0].id);
+    // Last page — no cursor.
+    expect(secondPage.nextPageToken).toBe("");
+  });
+
+  it("CancelTask — publishes a canceled Task for a known taskId", async () => {
     const taskId = "task-cancel-test-1";
     const contextId = "ctx-cancel-1";
-    const tasks = new Map<string, Task>([
+    const tasks = new Map<string, PlainTask>([
       [taskId, buildSubmittedTask(taskId, contextId)]
     ]);
     const identity = {
@@ -282,17 +315,17 @@ describe("POST /a2a", () => {
 
     vi.spyOn(env.ProactiveAgent, "get").mockReturnValue({
       getTask: vi.fn(async (id: string) => tasks.get(id) ?? null),
-      saveTask: vi.fn(async (task: Task) => {
+      saveTask: vi.fn(async (task: PlainTask) => {
         tasks.set(task.id, task);
       }),
       cancelTask: vi.fn(async (id: string) => {
         const task = tasks.get(id);
         if (!task) return null;
-        const canceled = {
+        const canceled: PlainTask = {
           ...task,
           status: {
             ...task.status,
-            state: "canceled" as const,
+            state: TaskState.TASK_STATE_CANCELED,
             timestamp: new Date().toISOString()
           }
         };
@@ -304,26 +337,19 @@ describe("POST /a2a", () => {
     const res = await postRpc(cancelBody(taskId), identity);
 
     expect(res.status).toBe(200);
-    const body = await res.json<{
-      result: { kind: string; id: string; status: { state: string } };
-    }>();
-    expect(body.result).toBeDefined();
-    expect(body.result.kind).toBe("task");
-    expect(body.result.id).toBe(taskId);
-    // Cancel must flip the state to "canceled" — the notify workflow skips canceled tasks.
-    expect(body.result.status.state).toBe("canceled");
+    const task = await resultTask(res);
+    expect(task.id).toBe(taskId);
+    // Cancel must flip the state — the notify workflow skips canceled tasks.
+    expect(task.status?.state).toBe(TaskState.TASK_STATE_CANCELED);
   });
 
-  it("tasks/cancel — returns taskNotFound error for an unknown taskId", async () => {
+  it("CancelTask — returns taskNotFound error for an unknown taskId", async () => {
     const res = await postRpc(cancelBody("no-such-task"), {
       key: "custom:1:ada"
     });
     expect(res.status).toBe(200);
-    const body = await res.json<{
-      error?: { code: number; message: string };
-    }>();
     // A2A error code -32001 = TaskNotFound
-    expect(body.error?.code).toBe(-32001);
+    expect((await rpcError(res))?.code).toBe(-32001);
   });
 });
 

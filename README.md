@@ -4,7 +4,8 @@ A complete, deployable **reference custom agent** for
 [looping-gateway](https://github.com/Looping-AI/looping-gateway). It shows
 exactly what a third party must implement to be safely registered and routed to
 by the gateway — using **zero shared secrets**. All trust flows through
-asymmetric Ed25519 signatures over public JWKS.
+asymmetric Ed25519 signatures over public JWKS. It speaks **A2A protocol v1.0**
+(`@a2a-js/sdk` v1) over JSON-RPC.
 
 Replies are **asynchronous** (A2A push notifications): the agent accepts a turn
 immediately with a `submitted` task and delivers the answer later by POSTing the
@@ -103,7 +104,7 @@ Attach it to channels, then mention it with its `::name` reference.
 
 ## Architecture
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full trust model, sequence diagrams, canonical JSON spec, environment variables, and file map.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full trust model, sequence diagrams, the card-signing contract, environment variables, and file map.
 
 ## Feedback
 

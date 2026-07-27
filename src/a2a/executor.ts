@@ -1,22 +1,15 @@
-import type {
-  AgentExecutor,
-  ExecutionEventBus,
-  RequestContext
+import {
+  AgentEvent,
+  type AgentExecutor,
+  type ExecutionEventBus,
+  type RequestContext
 } from "@a2a-js/sdk/server";
-import type { PushNotificationConfig } from "@a2a-js/sdk";
 import { env } from "cloudflare:workers";
+import type { Task } from "@a2a-js/sdk";
 import type { GatewayIdentity } from "./verify";
 import type { NotifyTaskParams } from "@/workflows/notify-task";
 import { getAgent } from "@/proactive-agent";
-import { textOf } from "./inbound";
-
-/** Per-request config the outer Worker extracts from `message/send` and injects. */
-export interface ExecutorConfig {
-  /** The gateway's callback webhook + validation token (required for `message/send`). */
-  pushConfig?: PushNotificationConfig;
-  /** This agent's card-signing JWKS URL — the callback JWT `jku`. */
-  jku: string;
-}
+import { textOf } from "./parts";
 
 /**
  * Derive the deterministic {@link NotifyTaskWorkflow} instance id for a turn. Keyed
@@ -28,30 +21,36 @@ export function workflowIdForMessage(messageId: string): string {
 }
 
 /**
- * A2A executor for the **async accept + notify** contract. On `message/send` it no
- * longer blocks on generation: it records a `submitted` Task in the caller's DO
+ * A2A executor for the **async accept + notify** contract. On `SendMessage` it
+ * does not block on generation: it records a `submitted` Task in the caller's DO
  * (idempotent on `messageId`), hands the turn to a durable
  * {@link file://../workflows/notify-task.ts NotifyTaskWorkflow}, and publishes the
  * accepted Task immediately as the response. The workflow generates the reply and
  * POSTs it to the gateway's push-notification webhook out of band.
  *
- * The verified caller identity + the request's push config come from the
- * constructor: the outer Worker builds one executor per verified request.
+ * The verified caller identity comes from the constructor — the outer Worker
+ * builds one executor per verified request. The push config comes from the
+ * request itself: v1.0 hands the executor the whole `SendMessageRequest` via
+ * {@link RequestContext.request}, so nothing has to be threaded around it.
  */
 export class A2AExecutor implements AgentExecutor {
   constructor(
     private readonly identity: GatewayIdentity,
-    private readonly cfg: ExecutorConfig
+    /** This agent's card-signing JWKS URL — the callback JWT `jku`. */
+    private readonly jku: string
   ) {}
 
   execute = async (
     requestContext: RequestContext,
     eventBus: ExecutionEventBus
   ): Promise<void> => {
-    const pushConfig = this.cfg.pushConfig;
-    // Defensive: the Worker validates url + token before the executor runs.
+    const pushConfig =
+      requestContext.request.configuration?.taskPushNotificationConfig;
+    // Defensive: the Worker validates url + token before the executor runs, and
+    // must keep doing so — a throw here is turned into a `failed` Task by the
+    // request handler, not into the JSON-RPC error the caller needs to see.
     if (!pushConfig?.url || !pushConfig.token) {
-      throw new Error("pushNotificationConfig url and token are required");
+      throw new Error("taskPushNotificationConfig url and token are required");
     }
 
     const text = textOf(requestContext.userMessage);
@@ -64,24 +63,29 @@ export class A2AExecutor implements AgentExecutor {
 
     // Record (or reuse) the submitted Task, then start the durable workflow. Both
     // are idempotent, so a dispatch retry heals a crash between the two.
-    const task = await stub.beginTask({
+    const accepted = await stub.beginTask({
       messageId,
       taskId: requestContext.taskId,
       contextId
     });
+    // Widened in one explicit step: DO-stub returns come back through
+    // Cloudflare's RPC type mapping, and letting that mapped type flow into a
+    // generic SDK call site instead exceeds TypeScript's instantiation depth on
+    // the v1.0 (proto-generated) model.
+    const task: Task = accepted;
 
     await this.startWorkflow(messageId, {
-      taskId: task.id,
+      taskId: accepted.id,
       text,
       identity: this.identity,
       contextId,
       pushUrl: pushConfig.url,
       pushToken: pushConfig.token,
-      jku: this.cfg.jku
+      jku: this.jku
     });
 
     // The accept ack: a `submitted` Task, not a Message. Returned synchronously.
-    eventBus.publish(task);
+    eventBus.publish(AgentEvent.task(task));
     eventBus.finished();
   };
 
@@ -102,7 +106,7 @@ export class A2AExecutor implements AgentExecutor {
   }
 
   /**
-   * `tasks/cancel`: best-effort mark the task canceled in the DO and publish the
+   * `CancelTask`: best-effort mark the task canceled in the DO and publish the
    * canceled Task. The in-flight workflow's `notify` step skips a canceled task.
    */
   cancelTask = async (
@@ -110,7 +114,7 @@ export class A2AExecutor implements AgentExecutor {
     eventBus: ExecutionEventBus
   ): Promise<void> => {
     const task = await getAgent(this.identity).cancelTask(taskId);
-    if (task) eventBus.publish(task);
+    if (task) eventBus.publish(AgentEvent.task(task));
     eventBus.finished();
   };
 }

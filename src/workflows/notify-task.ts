@@ -1,5 +1,6 @@
 import { WorkflowEntrypoint, env } from "cloudflare:workers";
 import type { WorkflowEvent, WorkflowStep } from "cloudflare:workers";
+import { TaskState } from "@a2a-js/sdk";
 import type { GatewayIdentity } from "@/a2a/verify";
 import { parsePrivateJwk } from "@/a2a/card";
 import {
@@ -101,7 +102,7 @@ export async function runNotifyTask(
   // Persist the terminal task, unless the caller canceled it meanwhile.
   const canceled = await step.do("complete", async () => {
     const current = await stub.getTask(p.taskId);
-    if (current?.status.state === "canceled") return true;
+    if (current?.status.state === TaskState.TASK_STATE_CANCELED) return true;
     await stub.completeTask(task);
     return false;
   });
