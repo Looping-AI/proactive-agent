@@ -182,7 +182,6 @@ export async function runTurn(args: RunTurnArgs): Promise<TurnOutcome> {
     // needs this one for context. `shouldReply` fails open, so a triage outage
     // degrades to the old behaviour (run the turn) rather than to a silent agent.
     if (!(await shouldReply(models.triage(), history))) {
-      console.debug("[agent-loop] triage — declining to answer");
       return { kind: "no_reply" };
     }
 

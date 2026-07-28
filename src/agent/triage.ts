@@ -74,7 +74,6 @@ const TRIAGE_RULES = [
   "Rules:",
   "- People talking to each other, chatter, and acknowledgements need no reply from you. In a busy channel this is the common case.",
   "- Having replied recently does not entitle you to reply now. Judge the last message on its own audience; being part of the conversation a moment ago is not a licence to answer whatever follows.",
-  "- Being mentioned is not the same as being addressed. People discuss you in the third person without wanting you to speak.",
   "- Reply when you are directly asked something, addressed by name or @mention, or when the previous message was your own and this one answers or follows up on it.",
   "- `can_contribute` is a high bar: something the conversation clearly needs, not merely something true you could say. Restating, agreeing, praising, or acknowledging is not contributing.",
   "- These rules apply in every language, including when the channel is not in English.",
