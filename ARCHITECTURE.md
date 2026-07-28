@@ -89,17 +89,42 @@ Task as the accept (see **Async task delivery** below). The DO backs a
   compaction still shortens history.
 - **Model pair** ([`src/agent/model.ts`](src/agent/model.ts)): a primary + fallback
   Workers-AI model (via [`workers-ai-provider`](https://www.npmjs.com/package/workers-ai-provider)
-  routed through an AI Gateway); also the compaction summarizer. Model ids, gateway
-  slug, and Session tuning are constants in [`src/config.ts`](src/config.ts).
+  routed through an AI Gateway); also the compaction summarizer. Alongside them a
+  third, much smaller model backs triage (below) — it has no fallback, because
+  triage fails open. Model ids, gateway slug, and Session tuning are constants in
+  [`src/config.ts`](src/config.ts).
+- **Triage gate** ([`src/agent/triage.ts`](src/agent/triage.ts)): the agent sees every
+  message in its channels and most are not for it, so `runTurn` classifies before it
+  generates. A structured-output call (`generateText` + `Output.object`) over the last
+  few messages answers one question — should this be replied to? — and a negative
+  verdict ends the turn before the chat model is ever reached.
+
+  It sits here rather than in the loop because the judgement is unreliable inside it:
+  emitting text is the model's default, so staying quiet means suppressing that default
+  _and_ correctly picking `no_reply` out of half a dozen tools, and when it fails it
+  fails invisibly (not calling a tool is indistinguishable from deciding not to). A
+  schema cannot be skipped, so the question always gets asked. The reasoning booleans
+  are declared **before** `should_reply` on purpose: constrained decoding fills fields
+  in order, so the model commits to who the message is for before it can name a
+  verdict. `reason` comes last so it justifies rather than steers.
+
+  Triage **fails open** — any error answers "reply". The two mistakes are not
+  symmetric: a wrong reply is visible noise, a wrong silence is invisible to the person
+  waiting on an answer. So an outage degrades to the pre-triage behaviour, never to a
+  mute agent.
+
 - **Turn loop** ([`src/agent/loop.ts`](src/agent/loop.ts)): `runTurn` appends the
-  user turn to the Session, runs a bounded multi-step `generateText` loop
-  (`stepCountIs(MAX_STEPS)`) over the Session history + soul + memory, persists the
-  assistant reply, and returns a `TurnOutcome` — the final reply text, `no_reply`
-  when the agent declines to answer (it called the `no_reply` tool; the
-  user turn is still persisted, only the reply is withheld), or `failed`. The agent may decline
-  as its first move or after investigating, but only until it has streamed any
-  content — a single turn-level `repliedAny` flag both offers/withdraws the tool
-  and interprets the outcome, so once it has spoken it must finish with a reply.
+  user turn to the Session, consults the triage gate, runs a bounded multi-step
+  `generateText` loop (`stepCountIs(MAX_STEPS)`) over the Session history + soul +
+  memory, persists the assistant reply, and returns a `TurnOutcome` — the final reply
+  text, `no_reply`, or `failed`. Two independent routes reach `no_reply`, covering
+  different moments: the gate declines up front on the message itself, and past it the
+  agent can still call the `no_reply` tool to decline _late_ — having looked something
+  up and concluded there is nothing worth adding. Either way the user turn is
+  persisted and only the reply withheld, so the agent follows the channel whether or
+  not it speaks. The late route is available only until it has streamed any content —
+  a single turn-level `repliedAny` flag both offers/withdraws the tool and interprets
+  the outcome, so once it has spoken it must finish with a reply.
   Primary→fallback on error; `runTurn` never throws. A **transient**
   (capacity/timeout) failure resolves to a friendly try-again reply — the turn
   genuinely ended by saying that — while an **unexpected** failure returns
@@ -231,7 +256,8 @@ Two things the signer must get right, both enforced by tests:
 | [`src/a2a/notify.ts`](src/a2a/notify.ts)                             | Build the submitted/completed/failed Tasks (including the message-less no-reply-completion shape); sign + POST the gateway push-notification callback.  |
 | [`src/workflows/notify-task.ts`](src/workflows/notify-task.ts)       | `NotifyTaskWorkflow` — durable controller: converse → complete → notify the gateway.                                                                    |
 | [`src/agent/loop.ts`](src/agent/loop.ts)                             | `runTurn` — Session turn runner, returns a `TurnOutcome` (reply, no_reply, or failed); owns `no_reply` gating (primary → fallback, transient handling). |
-| [`src/agent/model.ts`](src/agent/model.ts)                           | Workers-AI primary/fallback model pair (via AI Gateway).                                                                                                |
+| [`src/agent/triage.ts`](src/agent/triage.ts)                         | Pre-turn reply/silence classifier — structured-output verdict over the recent transcript, run before the chat model. Fails open.                        |
+| [`src/agent/model.ts`](src/agent/model.ts)                           | Workers-AI primary/fallback/triage models (via AI Gateway).                                                                                             |
 | [`src/agent/prompt.ts`](src/agent/prompt.ts)                         | Soul (identity + rules) + per-request caller context + `NO_REPLY_GUIDANCE` (until the agent has spoken).                                                |
 | [`src/agent/tools.ts`](src/agent/tools.ts)                           | `browser_*`, the gated `recall` tool, and the ungated `no_reply` tool (pure handlers + AI-SDK wiring).                                                  |
 | [`src/agent/recall.ts`](src/agent/recall.ts)                         | Episodic recall: embed + upsert compacted-away messages to Vectorize; semantic search.                                                                  |

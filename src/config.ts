@@ -9,6 +9,27 @@ export const CHAT_MODEL_ID = "@cf/zai-org/glm-5.2";
 /** Fallback model tried when the primary model throws an error. */
 export const CHAT_FALLBACK_MODEL_ID = "@cf/google/gemma-4-26b-a4b-it";
 
+/**
+ * Model for the pre-turn triage classifier (see {@link file://./agent/triage.ts}).
+ *
+ * Deliberately not the chat model: triage is a narrow, high-volume classification
+ * that runs on *every* inbound message, so it wants something small and fast. An
+ * MoE with ~3B active parameters is cheap enough to sit in front of every turn,
+ * and Qwen is the catalog's strongest multilingual family — which matters because
+ * the channels this agent watches are not English-only.
+ */
+export const TRIAGE_MODEL_ID = "@cf/qwen/qwen3-30b-a3b-fp8";
+
+/**
+ * How many trailing history messages the triage classifier sees, including the
+ * new turn. A bare message is often unclassifiable ("yes", "thanks", "and the
+ * second one?") — it only resolves against what came before.
+ */
+export const TRIAGE_HISTORY_MESSAGES = 12;
+
+/** Per-message char cap in the triage prompt — keeps the classify call small. */
+export const TRIAGE_MESSAGE_MAX_CHARS = 500;
+
 /** Cloudflare AI Gateway slug — "default" auto-provisions a gateway on first request. */
 export const AI_GATEWAY_ID = "default";
 
