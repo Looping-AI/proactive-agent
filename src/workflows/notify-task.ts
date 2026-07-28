@@ -5,6 +5,7 @@ import type { GatewayIdentity } from "@/a2a/verify";
 import { parsePrivateJwk } from "@/a2a/card";
 import {
   buildCompletedTask,
+  buildFailedTask,
   buildNoReplyCompletedTask,
   postNotification,
   signCallbackJwt
@@ -77,27 +78,35 @@ export async function runNotifyTask(
     await stub.markWorking(p.taskId);
   });
 
-  // Generate the reply. Durable + retried; `converse` resolves its own transient
-  // failures to a friendly string, so a throw here is a genuine RPC fault. The
-  // push context lets the DO stream intermediate `working` callbacks live during
-  // generation; this step still returns only the terminal reply text — or `null`
-  // when the agent chose not to reply at all.
-  const reply = await step.do("generate", () =>
-    stub.converse(p.text, p.identity, {
+  // Generate the reply. Durable + retried; `converse` never rejects for a turn
+  // failure — it reports one as `failed` — so a throw here is a genuine RPC
+  // fault. The push context lets the DO stream intermediate `working` callbacks
+  // live during generation; this step returns only how the turn ended.
+  const outcome = await step.do("generate", async () => {
+    const result = await stub.converse(p.text, p.identity, {
       taskId: p.taskId,
       contextId: p.contextId,
       pushUrl: p.pushUrl,
       pushToken: p.pushToken,
       jku: p.jku
-    })
-  );
+    });
+    // Projected onto a plain object literal: a DO RPC return carries a
+    // `Disposable` brand whose symbol key a step result cannot serialize.
+    return result.kind === "no_reply"
+      ? { kind: result.kind }
+      : { kind: result.kind, text: result.text };
+  });
 
-  // A no-reply turn still completes and still calls back — the gateway's pending
-  // row must resolve either way. It just carries no message to post to Slack.
+  // Three terminal shapes. A no-reply turn still completes and still calls back —
+  // the gateway's pending row must resolve either way — it just carries no
+  // message to post to Slack. A failed turn must call back as `failed`: the state
+  // is the only signal the gateway has that the turn broke.
   const task =
-    reply === null
+    outcome.kind === "no_reply"
       ? buildNoReplyCompletedTask(p.taskId, p.contextId)
-      : buildCompletedTask(p.taskId, p.contextId, reply);
+      : outcome.kind === "failed"
+        ? buildFailedTask(p.taskId, p.contextId, outcome.text)
+        : buildCompletedTask(p.taskId, p.contextId, outcome.text);
 
   // Persist the terminal task, unless the caller canceled it meanwhile.
   const canceled = await step.do("complete", async () => {

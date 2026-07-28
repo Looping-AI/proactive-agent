@@ -24,8 +24,8 @@ sequenceDiagram
     Agent->>Agent: record submitted Task (DO) + start NotifyTaskWorkflow
     Agent-->>Gateway: submitted Task (the accept — returns immediately)
     Note over Agent: workflow: converse() over the caller's Session (out of band)
-    Agent->>Gateway: POST taskPushNotificationConfig.url (/a2a/notifications)<br/>x-a2a-notification-token + Bearer(card-key JWT), body = StreamResponse{task: completed Task}<br/>(no status.message when the agent declines to reply)
-    Gateway->>Gateway: verify token row + callback JWT (pinned card key), post reply to Slack (nothing to post when it declined)
+    Agent->>Gateway: POST taskPushNotificationConfig.url (/a2a/notifications)<br/>x-a2a-notification-token + Bearer(card-key JWT), body = StreamResponse{task: terminal Task}<br/>(completed, or failed when the turn broke; no status.message when the agent declines to reply)
+    Gateway->>Gateway: verify token row + callback JWT (pinned card key), post reply to Slack (marked when failed; nothing to post when it declined)
 ```
 
 This agent therefore does three things:
@@ -94,18 +94,24 @@ Task as the accept (see **Async task delivery** below). The DO backs a
 - **Turn loop** ([`src/agent/loop.ts`](src/agent/loop.ts)): `runTurn` appends the
   user turn to the Session, runs a bounded multi-step `generateText` loop
   (`stepCountIs(MAX_STEPS)`) over the Session history + soul + memory, persists the
-  assistant reply, and returns a `TurnOutcome` — either the final reply text or
-  `no_reply` when the agent declines to answer (it called the `no_reply` tool; the
-  user turn is still persisted, only the reply is withheld). The agent may decline
+  assistant reply, and returns a `TurnOutcome` — the final reply text, `no_reply`
+  when the agent declines to answer (it called the `no_reply` tool; the
+  user turn is still persisted, only the reply is withheld), or `failed`. The agent may decline
   as its first move or after investigating, but only until it has streamed any
   content — a single turn-level `repliedAny` flag both offers/withdraws the tool
   and interprets the outcome, so once it has spoken it must finish with a reply.
-  Primary→fallback on error; a transient (capacity/timeout) or unexpected failure
-  resolves to a friendly reply rather than throwing.
+  Primary→fallback on error; `runTurn` never throws. A **transient**
+  (capacity/timeout) failure resolves to a friendly try-again reply — the turn
+  genuinely ended by saying that — while an **unexpected** failure returns
+  `failed`, which the workflow delivers as a `failed` Task. That split matters
+  because A2A v1.0 carries no structured task-level error: the terminal state is
+  the only signal the gateway has that a turn broke, and a `completed` Task
+  holding an apology is indistinguishable from a real answer.
   [`ProactiveAgent.converse`](src/proactive-agent/index.ts) is the DO's one public
-  RPC method — it wraps `runTurn` and returns the reply text, or `null` for a
-  no-reply turn (the union is collapsed to `string | null` so it crosses the DO/RPC
-  boundary).
+  RPC method — it wraps `runTurn` and returns the `TurnOutcome` whole. The
+  workflow projects it onto a plain object literal inside its `generate` step,
+  because it is the `step.do(...)` **return** that must be `Rpc.Serializable`, not
+  what an RPC hands back inside one.
 - **Soul + caller context** ([`src/agent/prompt.ts`](src/agent/prompt.ts)): the frozen
   `"soul"` feeds the Session soul block; the verified caller is appended per turn as
   a system suffix, and `NO_REPLY_GUIDANCE` is appended on every step until the agent
@@ -149,10 +155,11 @@ This agent implements that contract in three moving parts:
   controller. Its `step.do(...)` steps run `converse()` on the caller's DO
   (native RPC — a Workflow can't touch the DO's SQLite directly, so turn inputs
   ride as the workflow payload and task state is mutated only through DO RPC),
-  then POST the completed Task to the gateway webhook. When the agent declined to
-  reply (`converse` returned `null`) the completed Task carries **no `status.message`** —
-  the callback still fires so the gateway's pending row resolves, it just has
-  nothing to post. Steps are durable and retried; a future human-approval
+  then POST the terminal Task to the gateway webhook. The `TurnOutcome` picks one
+  of three shapes: `completed` carrying the reply; `completed` with **no
+  `status.message`** when the agent declined to reply (the callback still fires so
+  the gateway's pending row resolves, it just has nothing to post); or `failed`
+  carrying user-safe text when the turn broke. Steps are durable and retried; a future human-approval
   interrupt slots in as a `step.waitForEvent` between generation and delivery. Idempotency comes from the deterministic
   instance id (a dispatch retry never starts a second run) plus the gateway's
   single-use callback token, giving exactly-once effect.
@@ -211,26 +218,26 @@ Two things the signer must get right, both enforced by tests:
 
 ## Files
 
-| File                                                                 | Role                                                                                                                                            |
-| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`src/index.ts`](src/index.ts)                                       | Worker entry: card / JWKS; verifies JWT, then runs the A2A JSON-RPC server dispatching into the caller's DO.                                    |
-| [`src/a2a/card.ts`](src/a2a/card.ts)                                 | Build + sign the AgentCard; derive public JWKS; parse signing key.                                                                              |
-| [`src/a2a/verify.ts`](src/a2a/verify.ts)                             | Verify the gateway identity JWT.                                                                                                                |
-| [`src/proactive-agent/index.ts`](src/proactive-agent/index.ts)       | `ProactiveAgent` DO — owns the caller's Session (`converse()`) + durable async task state (`beginTask`, …).                                     |
-| [`src/a2a/task.ts`](src/a2a/task.ts)                                 | `PlainTask` & co. — the SDK task types narrowed for the DO RPC boundary; `taskStateLabel`.                                                      |
-| [`src/agent/session.ts`](src/agent/session.ts)                       | The continuous Session (soul + memory + compaction).                                                                                            |
-| [`src/a2a/executor.ts`](src/a2a/executor.ts)                         | `A2AExecutor` — accepts a turn (submitted Task) and starts the notify workflow.                                                                 |
-| [`src/a2a/task-store.ts`](src/a2a/task-store.ts)                     | `DurableTaskStore` — DO-backed a2a-js `TaskStore` (durable task state across accept→callback).                                                  |
-| [`src/a2a/notify.ts`](src/a2a/notify.ts)                             | Build the submitted/completed Tasks (including the message-less no-reply-completion shape); sign + POST the gateway push-notification callback. |
-| [`src/workflows/notify-task.ts`](src/workflows/notify-task.ts)       | `NotifyTaskWorkflow` — durable controller: converse → complete → notify the gateway.                                                            |
-| [`src/agent/loop.ts`](src/agent/loop.ts)                             | `runTurn` — Session turn runner, returns a `TurnOutcome` (reply or no_reply); owns `no_reply` gating (primary → fallback, transient handling).  |
-| [`src/agent/model.ts`](src/agent/model.ts)                           | Workers-AI primary/fallback model pair (via AI Gateway).                                                                                        |
-| [`src/agent/prompt.ts`](src/agent/prompt.ts)                         | Soul (identity + rules) + per-request caller context + `NO_REPLY_GUIDANCE` (until the agent has spoken).                                        |
-| [`src/agent/tools.ts`](src/agent/tools.ts)                           | `browser_*`, the gated `recall` tool, and the ungated `no_reply` tool (pure handlers + AI-SDK wiring).                                          |
-| [`src/agent/recall.ts`](src/agent/recall.ts)                         | Episodic recall: embed + upsert compacted-away messages to Vectorize; semantic search.                                                          |
-| [`src/a2a/parts.ts`](src/a2a/parts.ts)                               | v1.0 part/message constructors + readers (`textPart`, `partsText`, `textOf`) — the one place touching the `@a2a-js/sdk` message shape.          |
-| [`src/a2a/context.ts`](src/a2a/context.ts)                           | `ServerCallContext` bridge for `fetch` (the v1.0 handler requires one) + the verified caller as its `User`.                                     |
-| [`src/agent/history.ts`](src/agent/history.ts)                       | `<turn>` provenance parsing + Session-history message glue (no A2A types).                                                                      |
-| [`src/config.ts`](src/config.ts)                                     | Model ids, AI Gateway slug, loop bound, Session/compaction tuning.                                                                              |
-| [`src/proactive-agent/manifest.ts`](src/proactive-agent/manifest.ts) | AgentCard identity + advertised skills.                                                                                                         |
-| [`scripts/generate-keys.mjs`](scripts/generate-keys.mjs)             | Ed25519 JWK keypair generator.                                                                                                                  |
+| File                                                                 | Role                                                                                                                                                    |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`src/index.ts`](src/index.ts)                                       | Worker entry: card / JWKS; verifies JWT, then runs the A2A JSON-RPC server dispatching into the caller's DO.                                            |
+| [`src/a2a/card.ts`](src/a2a/card.ts)                                 | Build + sign the AgentCard; derive public JWKS; parse signing key.                                                                                      |
+| [`src/a2a/verify.ts`](src/a2a/verify.ts)                             | Verify the gateway identity JWT.                                                                                                                        |
+| [`src/proactive-agent/index.ts`](src/proactive-agent/index.ts)       | `ProactiveAgent` DO — owns the caller's Session (`converse()`) + durable async task state (`beginTask`, …).                                             |
+| [`src/a2a/task.ts`](src/a2a/task.ts)                                 | `PlainTask` & co. — the SDK task types narrowed for the DO RPC boundary; `taskStateLabel`.                                                              |
+| [`src/agent/session.ts`](src/agent/session.ts)                       | The continuous Session (soul + memory + compaction).                                                                                                    |
+| [`src/a2a/executor.ts`](src/a2a/executor.ts)                         | `A2AExecutor` — accepts a turn (submitted Task) and starts the notify workflow.                                                                         |
+| [`src/a2a/task-store.ts`](src/a2a/task-store.ts)                     | `DurableTaskStore` — DO-backed a2a-js `TaskStore` (durable task state across accept→callback).                                                          |
+| [`src/a2a/notify.ts`](src/a2a/notify.ts)                             | Build the submitted/completed/failed Tasks (including the message-less no-reply-completion shape); sign + POST the gateway push-notification callback.  |
+| [`src/workflows/notify-task.ts`](src/workflows/notify-task.ts)       | `NotifyTaskWorkflow` — durable controller: converse → complete → notify the gateway.                                                                    |
+| [`src/agent/loop.ts`](src/agent/loop.ts)                             | `runTurn` — Session turn runner, returns a `TurnOutcome` (reply, no_reply, or failed); owns `no_reply` gating (primary → fallback, transient handling). |
+| [`src/agent/model.ts`](src/agent/model.ts)                           | Workers-AI primary/fallback model pair (via AI Gateway).                                                                                                |
+| [`src/agent/prompt.ts`](src/agent/prompt.ts)                         | Soul (identity + rules) + per-request caller context + `NO_REPLY_GUIDANCE` (until the agent has spoken).                                                |
+| [`src/agent/tools.ts`](src/agent/tools.ts)                           | `browser_*`, the gated `recall` tool, and the ungated `no_reply` tool (pure handlers + AI-SDK wiring).                                                  |
+| [`src/agent/recall.ts`](src/agent/recall.ts)                         | Episodic recall: embed + upsert compacted-away messages to Vectorize; semantic search.                                                                  |
+| [`src/a2a/parts.ts`](src/a2a/parts.ts)                               | v1.0 part/message constructors + readers (`textPart`, `partsText`, `textOf`) — the one place touching the `@a2a-js/sdk` message shape.                  |
+| [`src/a2a/context.ts`](src/a2a/context.ts)                           | `ServerCallContext` bridge for `fetch` (the v1.0 handler requires one) + the verified caller as its `User`.                                             |
+| [`src/agent/history.ts`](src/agent/history.ts)                       | `<turn>` provenance parsing + Session-history message glue (no A2A types).                                                                              |
+| [`src/config.ts`](src/config.ts)                                     | Model ids, AI Gateway slug, loop bound, Session/compaction tuning.                                                                                      |
+| [`src/proactive-agent/manifest.ts`](src/proactive-agent/manifest.ts) | AgentCard identity + advertised skills.                                                                                                                 |
+| [`scripts/generate-keys.mjs`](scripts/generate-keys.mjs)             | Ed25519 JWK keypair generator.                                                                                                                          |

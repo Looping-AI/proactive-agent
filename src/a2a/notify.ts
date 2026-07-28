@@ -160,6 +160,34 @@ export function buildCompletedTask(
 }
 
 /**
+ * The terminal `failed` Task POSTed to the gateway callback — an unexpected,
+ * non-transient failure aborted the turn.
+ *
+ * A2A v1.0 gives a task no structured error (`TaskStatus` is only
+ * `{state, message, timestamp}`), so the state *is* the failure signal and `text`
+ * is the only place to explain. Keep that text user-safe: the gateway renders it
+ * to a human, under its own "⚠️ *Agent …* (failed):" prefix.
+ *
+ * Shares the `${taskId}:final` messageId with {@link buildCompletedTask} by
+ * design: a Task terminates exactly once and the two states are mutually
+ * exclusive, so only one of them is ever built and posted — and a notify retry
+ * re-posts that same one under the same dedupe key.
+ */
+export function buildFailedTask(
+  taskId: string,
+  contextId: string,
+  text: string
+): PlainTask {
+  return buildTaskUpdate(
+    taskId,
+    contextId,
+    TaskState.TASK_STATE_FAILED,
+    text,
+    `${taskId}:final`
+  );
+}
+
+/**
  * Sign the callback JWT the gateway verifies against our pinned card key. The
  * protected header mirrors the card signature (`kid`+`jku`); `aud` must equal the
  * exact webhook URL the gateway handed us in the `taskPushNotificationConfig`.

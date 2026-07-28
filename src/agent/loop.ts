@@ -22,13 +22,23 @@ export const TRANSIENT_REPLY =
   "The AI service is temporarily unavailable. Please try again in a moment.";
 
 /**
- * How a turn ended: with a reply to deliver, or with the agent deliberately
- * declining to answer (it called the `no_reply` tool without having sent
- * anything first). Distinct from an empty reply, which means the model failed and
- * yields {@link TRANSIENT_REPLY}.
+ * How a turn ended:
+ * - `reply`    — there is an answer to deliver. Includes the *transient* failure
+ *                path ({@link TRANSIENT_REPLY}): the model was briefly
+ *                unavailable, nothing is broken, and the turn genuinely ended by
+ *                telling the user to try again.
+ * - `no_reply` — the agent deliberately declined to answer (it called the
+ *                `no_reply` tool without having sent anything first).
+ * - `failed`   — an unexpected, non-transient failure aborted the turn. The
+ *                distinction from `reply` is load-bearing: it is what makes the
+ *                workflow POST a `failed` Task, and A2A v1.0 carries no
+ *                structured task error, so the terminal state is the only way to
+ *                tell the gateway this turn broke.
  */
 export type TurnOutcome =
-  { kind: "reply"; text: string } | { kind: "no_reply" };
+  | { kind: "reply"; text: string }
+  | { kind: "no_reply" }
+  | { kind: "failed"; text: string };
 
 /** The only part of a `StepResult` the no-reply predicates read. */
 type ToolCallingStep = { toolCalls: ReadonlyArray<{ toolName: string }> };
@@ -282,9 +292,12 @@ export async function runTurn(args: RunTurnArgs): Promise<TurnOutcome> {
       err: String(err),
       stack: err instanceof Error ? err.stack : undefined
     });
-    return {
-      kind: "reply",
-      text: isTransientAiError(err) ? TRANSIENT_REPLY : args.unexpectedReply
-    };
+    // A transient blip is a turn that completed by saying "try again" — the work
+    // is recoverable and nothing is broken. An unexpected error is a real
+    // failure, and `failed` is the only way to say so on the wire: A2A v1.0 has
+    // no structured task error, so the terminal state carries the whole signal.
+    return isTransientAiError(err)
+      ? { kind: "reply", text: TRANSIENT_REPLY }
+      : { kind: "failed", text: args.unexpectedReply };
   }
 }
