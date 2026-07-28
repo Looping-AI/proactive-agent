@@ -1,11 +1,13 @@
-import { SignJWT, importJWK, type JWK } from "jose";
-import type { Task } from "@a2a-js/sdk";
+import { SignJWT, type JWK } from "jose";
+import { TaskState, type Task } from "@a2a-js/sdk";
+import { V1PushNotificationSerializer } from "@a2a-js/sdk/server";
+import { agentTextMessage } from "./parts";
 import type { PlainTask } from "./task";
 
 /**
  * Outbound push-notification (accept + notify) helpers — the "notify" half of the
- * async A2A contract. The gateway dispatches `message/send` with a
- * `pushNotificationConfig` (webhook `url` + validation `token`), we accept
+ * async A2A contract. The gateway dispatches `SendMessage` with a
+ * `taskPushNotificationConfig` (webhook `url` + validation `token`), we accept
  * immediately with a `submitted` Task, and later POST the terminal Task back to
  * that webhook. This module builds the Task shapes and signs + sends that
  * callback.
@@ -23,9 +25,9 @@ const ALG = "EdDSA";
 
 /**
  * Header carrying the per-task validation `token` the gateway set in the
- * `pushNotificationConfig`. Echoed verbatim so the gateway can correlate the
+ * `taskPushNotificationConfig`. Echoed verbatim so the gateway can correlate the
  * callback to its pending task row. Must match looping-gateway's
- * `NOTIFICATION_TOKEN_HEADER` (`src/a2a/notifications.ts`).
+ * `NOTIFICATION_TOKEN_HEADER` (`src/a2a/notifications/remote.ts`).
  */
 export const NOTIFICATION_TOKEN_HEADER = "x-a2a-notification-token";
 
@@ -35,30 +37,45 @@ export const NOTIFICATION_TOKEN_HEADER = "x-a2a-notification-token";
  */
 const CALLBACK_TOKEN_TTL = "5m";
 
+/**
+ * The SDK's canonical v1.0 push-notification body encoder: the `StreamResponse`
+ * envelope as protobuf-JSON, with content type `application/a2a+json`. v1.0
+ * moved push notifications onto the same envelope the streaming transports use
+ * (v0.3 POSTed a bare `Task`), so the encoding is the SDK's rather than ours —
+ * the gateway decodes it with `StreamResponse.fromJSON`.
+ */
+const PUSH_SERIALIZER = new V1PushNotificationSerializer();
+
 /** A Task snapshot in `state` carrying no message — nothing to say, only a state change. */
 function buildBareTask(
   taskId: string,
   contextId: string,
-  state: "submitted" | "completed"
+  state: TaskState
 ): PlainTask {
   return {
-    kind: "task",
     id: taskId,
     contextId,
-    status: { state, timestamp: new Date().toISOString() }
+    status: {
+      state,
+      message: undefined,
+      timestamp: new Date().toISOString()
+    },
+    artifacts: [],
+    history: [],
+    metadata: undefined
   };
 }
 
 /**
  * The `submitted` Task we return synchronously to accept a turn (A2A §7.2). The
- * gateway only requires `kind:"task"` + a non-empty `id`; the actual reply
- * follows later via the callback.
+ * gateway only requires a non-empty `id`; the actual reply follows later via the
+ * callback.
  */
 export function buildSubmittedTask(
   taskId: string,
   contextId: string
 ): PlainTask {
-  return buildBareTask(taskId, contextId, "submitted");
+  return buildBareTask(taskId, contextId, TaskState.TASK_STATE_SUBMITTED);
 }
 
 /**
@@ -76,46 +93,36 @@ export function buildNoReplyCompletedTask(
   taskId: string,
   contextId: string
 ): PlainTask {
-  return buildBareTask(taskId, contextId, "completed");
+  return buildBareTask(taskId, contextId, TaskState.TASK_STATE_COMPLETED);
 }
 
 /**
  * A Task snapshot POSTed to the gateway callback in a given `state`, carrying one
- * `agent` message. The gateway's `extractText` reads `status.message.parts`, so
- * the text lives there. `messageId` is the gateway's per-message dedupe key, so
- * callers pass a **stable** id (never a fresh random per attempt) — a callback the
- * workflow/DO re-runs must reuse the same id or the gateway double-posts.
+ * `agent` message. The gateway reads the reply from `status.message.parts`, so
+ * the text lives there.
  */
 function buildTaskUpdate(
   taskId: string,
   contextId: string,
-  state: "working" | "completed",
+  state: TaskState,
   text: string,
   messageId: string
 ): PlainTask {
-  return {
-    kind: "task",
-    id: taskId,
+  const task = buildBareTask(taskId, contextId, state);
+  task.status.message = agentTextMessage({
+    messageId,
+    text,
     contextId,
-    status: {
-      state,
-      timestamp: new Date().toISOString(),
-      message: {
-        kind: "message",
-        role: "agent",
-        messageId,
-        parts: [{ kind: "text", text }],
-        contextId
-      }
-    }
-  };
+    taskId
+  });
+  return task;
 }
 
 /**
  * A non-terminal `working` Task snapshot carrying an intermediate content message.
  * Streamed live from the DO as the tool loop emits content before the final reply.
  * `messageId` is derived from `${taskId}:${stepIndex}` — stable across re-runs (see
- * {@link buildTaskUpdate}) so the gateway dedupes correctly on workflow replay.
+ * {@link agentTextMessage}) so the gateway dedupes correctly on workflow replay.
  */
 export function buildWorkingTask(
   taskId: string,
@@ -126,7 +133,7 @@ export function buildWorkingTask(
   return buildTaskUpdate(
     taskId,
     contextId,
-    "working",
+    TaskState.TASK_STATE_WORKING,
     text,
     `${taskId}:${stepIndex}`
   );
@@ -146,7 +153,7 @@ export function buildCompletedTask(
   return buildTaskUpdate(
     taskId,
     contextId,
-    "completed",
+    TaskState.TASK_STATE_COMPLETED,
     reply,
     `${taskId}:final`
   );
@@ -155,25 +162,24 @@ export function buildCompletedTask(
 /**
  * Sign the callback JWT the gateway verifies against our pinned card key. The
  * protected header mirrors the card signature (`kid`+`jku`); `aud` must equal the
- * exact webhook URL the gateway handed us in the `pushNotificationConfig`.
+ * exact webhook URL the gateway handed us in the `taskPushNotificationConfig`.
  */
 export async function signCallbackJwt(
   privateJwk: JWK & { kid: string },
   opts: { jku: string; aud: string }
 ): Promise<string> {
-  const key = await importJWK(privateJwk, ALG);
   return new SignJWT({})
     .setProtectedHeader({ alg: ALG, kid: privateJwk.kid, jku: opts.jku })
     .setAudience(opts.aud)
     .setIssuedAt()
     .setExpirationTime(CALLBACK_TOKEN_TTL)
-    .sign(key);
+    .sign(privateJwk);
 }
 
 /**
- * POST the terminal Task to the gateway's push-notification webhook. Returns the
- * raw `Response` so the caller (the workflow's `notify` step) can decide whether
- * a non-2xx warrants a retry.
+ * POST a Task snapshot to the gateway's push-notification webhook, wrapped in the
+ * v1.0 `StreamResponse` envelope. Returns the raw `Response` so the caller (the
+ * workflow's `notify` step) can decide whether a non-2xx warrants a retry.
  */
 export async function postNotification(
   url: string,
@@ -181,13 +187,16 @@ export async function postNotification(
   jwt: string,
   task: Task
 ): Promise<Response> {
+  const { body, contentType } = PUSH_SERIALIZER.serialize({
+    payload: { $case: "task", value: task }
+  });
   return fetch(url, {
     method: "POST",
     headers: {
-      "content-type": "application/json",
+      "content-type": contentType,
       authorization: `Bearer ${jwt}`,
       [NOTIFICATION_TOKEN_HEADER]: token
     },
-    body: JSON.stringify(task)
+    body
   });
 }

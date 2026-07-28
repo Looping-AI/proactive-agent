@@ -7,7 +7,9 @@
  */
 import { describe, it, expect } from "vitest";
 import { runInDurableObject } from "cloudflare:test";
+import { Role, TaskState } from "@a2a-js/sdk";
 import { AgentDB } from "@/db/db";
+import { agentTextMessage, partsText } from "@/a2a/parts";
 import { freshStub, doStorage, withTasks } from "../helpers/do";
 
 // ---------------------------------------------------------------------------
@@ -20,10 +22,9 @@ describe("tasks.begin", () => {
       tasks.begin({ messageId: "msg-1", taskId: "t-1", contextId: "ctx-1" })
     );
 
-    expect(task.kind).toBe("task");
     expect(task.id).toBe("t-1");
     expect(task.contextId).toBe("ctx-1");
-    expect(task.status.state).toBe("submitted");
+    expect(task.status.state).toBe(TaskState.TASK_STATE_SUBMITTED);
   });
 
   it("is idempotent on messageId — a dispatch retry returns the original task", async () => {
@@ -66,7 +67,7 @@ describe("tasks.get", () => {
     });
 
     expect(task?.id).toBe("t-2");
-    expect(task?.status.state).toBe("submitted");
+    expect(task?.status.state).toBe(TaskState.TASK_STATE_SUBMITTED);
   });
 });
 
@@ -84,12 +85,12 @@ describe("tasks.save", () => {
       });
       tasks.save({
         ...task,
-        status: { ...task.status, state: "working" }
+        status: { ...task.status, state: TaskState.TASK_STATE_WORKING }
       });
       return tasks.get("t-3");
     });
 
-    expect(result?.status.state).toBe("working");
+    expect(result?.status.state).toBe(TaskState.TASK_STATE_WORKING);
   });
 });
 
@@ -105,7 +106,7 @@ describe("tasks.markWorking", () => {
       return tasks.get("t-4");
     });
 
-    expect(result?.status.state).toBe("working");
+    expect(result?.status.state).toBe(TaskState.TASK_STATE_WORKING);
   });
 
   it("is a no-op for an unknown task", async () => {
@@ -132,24 +133,22 @@ describe("tasks.complete", () => {
       tasks.complete({
         ...task,
         status: {
-          state: "completed",
+          state: TaskState.TASK_STATE_COMPLETED,
           timestamp: new Date().toISOString(),
-          message: {
-            kind: "message",
-            role: "agent",
+          message: agentTextMessage({
             messageId: "reply-5",
-            parts: [{ kind: "text", text: "all done" }],
-            contextId: "ctx-5"
-          }
+            text: "all done",
+            contextId: "ctx-5",
+            taskId: "t-5"
+          })
         }
       });
       return tasks.get("t-5");
     });
 
-    expect(result?.status.state).toBe("completed");
-    expect(result?.status.message?.parts?.[0]).toMatchObject({
-      text: "all done"
-    });
+    expect(result?.status.state).toBe(TaskState.TASK_STATE_COMPLETED);
+    expect(result?.status.message?.role).toBe(Role.ROLE_AGENT);
+    expect(partsText(result?.status.message?.parts)).toBe("all done");
   });
 });
 
@@ -164,7 +163,7 @@ describe("tasks.cancel", () => {
       return tasks.cancel("t-6");
     });
 
-    expect(result?.status.state).toBe("canceled");
+    expect(result?.status.state).toBe(TaskState.TASK_STATE_CANCELED);
   });
 
   it("returns null for an unknown task", async () => {
@@ -182,7 +181,108 @@ describe("tasks.cancel", () => {
       return tasks.get("t-7");
     });
 
-    expect(result?.status.state).toBe("canceled");
+    expect(result?.status.state).toBe(TaskState.TASK_STATE_CANCELED);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// list
+// ---------------------------------------------------------------------------
+
+/** Default `list` query: no filters, first page, spec-default projection. */
+const LIST_ALL = {
+  contextId: "",
+  includeArtifacts: false,
+  limit: 50,
+  offset: 0
+};
+
+describe("tasks.list", () => {
+  it("returns every task newest-first with the unpaginated total", async () => {
+    const result = await withTasks("list-all", (tasks) => {
+      tasks.begin({ messageId: "l-1", taskId: "t-1", contextId: "ctx-a" });
+      tasks.begin({ messageId: "l-2", taskId: "t-2", contextId: "ctx-b" });
+      return tasks.list(LIST_ALL);
+    });
+
+    expect(result.totalSize).toBe(2);
+    expect(result.tasks.map((t) => t.id).sort()).toEqual(["t-1", "t-2"]);
+  });
+
+  it("filters by contextId", async () => {
+    const result = await withTasks("list-context", (tasks) => {
+      tasks.begin({ messageId: "l-3", taskId: "t-3", contextId: "ctx-a" });
+      tasks.begin({ messageId: "l-4", taskId: "t-4", contextId: "ctx-b" });
+      return tasks.list({ ...LIST_ALL, contextId: "ctx-b" });
+    });
+
+    expect(result.totalSize).toBe(1);
+    expect(result.tasks[0].id).toBe("t-4");
+  });
+
+  it("filters by state", async () => {
+    const result = await withTasks("list-state", (tasks) => {
+      tasks.begin({ messageId: "l-5", taskId: "t-5", contextId: "ctx-a" });
+      tasks.begin({ messageId: "l-6", taskId: "t-6", contextId: "ctx-a" });
+      tasks.markWorking("t-6");
+      return tasks.list({
+        ...LIST_ALL,
+        state: TaskState.TASK_STATE_WORKING
+      });
+    });
+
+    expect(result.tasks.map((t) => t.id)).toEqual(["t-6"]);
+  });
+
+  it("paginates with limit + offset and reports the full total", async () => {
+    const { first, second } = await withTasks("list-page", (tasks) => {
+      for (const n of [1, 2, 3]) {
+        tasks.begin({
+          messageId: `p-${n}`,
+          taskId: `p-${n}`,
+          contextId: "ctx-p"
+        });
+      }
+      return {
+        first: tasks.list({ ...LIST_ALL, limit: 2, offset: 0 }),
+        second: tasks.list({ ...LIST_ALL, limit: 2, offset: 2 })
+      };
+    });
+
+    expect(first.tasks).toHaveLength(2);
+    expect(second.tasks).toHaveLength(1);
+    expect(first.totalSize).toBe(3);
+    expect(second.totalSize).toBe(3);
+  });
+
+  it("drops artifacts unless asked for them (the spec's default)", async () => {
+    const result = await withTasks("list-artifacts", (tasks) => {
+      const task = tasks.begin({
+        messageId: "l-7",
+        taskId: "t-7",
+        contextId: "ctx-a"
+      });
+      tasks.save({
+        ...task,
+        artifacts: [
+          {
+            artifactId: "a-1",
+            name: "report",
+            description: "",
+            parts: [],
+            metadata: undefined,
+            extensions: []
+          }
+        ]
+      });
+      return {
+        without: tasks.list(LIST_ALL),
+        with: tasks.list({ ...LIST_ALL, includeArtifacts: true })
+      };
+    });
+
+    expect(result.without.tasks[0].artifacts).toEqual([]);
+    expect(result.with.tasks[0].artifacts).toHaveLength(1);
   });
 });
 

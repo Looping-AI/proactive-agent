@@ -24,6 +24,12 @@ const dbMigrations: MigrationConfig = {
         when: 1783508206066,
         tag: "0000_goofy_squadron_supreme",
         breakpoints: true
+      },
+      {
+        idx: 1,
+        when: 1785167066250,
+        tag: "0001_unusual_nova",
+        breakpoints: true
       }
     ]
   },
@@ -39,7 +45,12 @@ const dbMigrations: MigrationConfig = {
 --> statement-breakpoint
 CREATE UNIQUE INDEX \`notify_tasks_message_id_unique\` ON \`notify_tasks\` (\`message_id\`);
 --> statement-breakpoint
-CREATE INDEX \`idx_notify_tasks_created_at\` ON \`notify_tasks\` (\`created_at\`);`
+CREATE INDEX \`idx_notify_tasks_created_at\` ON \`notify_tasks\` (\`created_at\`);`,
+    m0001: `ALTER TABLE \`notify_tasks\` ADD \`context_id\` text DEFAULT '' NOT NULL;
+--> statement-breakpoint
+CREATE INDEX \`idx_notify_tasks_context\` ON \`notify_tasks\` (\`context_id\`);
+--> statement-breakpoint
+CREATE INDEX \`idx_notify_tasks_state\` ON \`notify_tasks\` (\`state\`);`
   }
 };
 

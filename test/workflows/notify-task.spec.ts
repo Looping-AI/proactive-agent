@@ -2,8 +2,9 @@ import { afterEach, describe, it, expect, vi } from "vitest";
 import { importJWK, jwtVerify } from "jose";
 import { env } from "cloudflare:workers";
 import type { WorkflowStep } from "cloudflare:workers";
-import type { Task } from "@a2a-js/sdk";
+import { StreamResponse, TaskState, type Task } from "@a2a-js/sdk";
 import type { ProactiveAgent } from "@/proactive-agent";
+import { partsText } from "@/a2a/parts";
 import { runNotifyTask, type NotifyTaskParams } from "@/workflows/notify-task";
 import {
   TEST_AGENT_PRIVATE_JWK,
@@ -20,7 +21,7 @@ interface StubCapture {
   completed?: { task: Task };
   /** What `converse` resolves to — `null` means the agent stayed silent. */
   reply: string | null;
-  currentState?: Task["status"]["state"];
+  currentState?: TaskState;
 }
 
 /** A `step` that just runs each callback inline (no durability/retry in tests). */
@@ -41,6 +42,14 @@ function params(): NotifyTaskParams {
     pushToken: "tok-xyz",
     jku: `${AGENT_ORIGIN}/.well-known/jwks.json`
   };
+}
+
+/** The Task inside a captured push-notification body, decoded as the gateway does. */
+function taskOf(body: string): Task | undefined {
+  const envelope = StreamResponse.fromJSON(JSON.parse(body));
+  return envelope.payload?.$case === "task"
+    ? envelope.payload.value
+    : undefined;
 }
 
 async function agentPublicKey() {
@@ -107,7 +116,9 @@ describe("NotifyTaskWorkflow", () => {
       pushUrl: PUSH_URL,
       pushToken: "tok-xyz"
     });
-    expect(cap.completed?.task.status.state).toBe("completed");
+    expect(cap.completed?.task.status?.state).toBe(
+      TaskState.TASK_STATE_COMPLETED
+    );
 
     // POSTed to the gateway webhook with the validation token + signed JWT.
     expect(captured.url).toBe(PUSH_URL);
@@ -122,14 +133,11 @@ describe("NotifyTaskWorkflow", () => {
     });
     expect(payload.aud).toBe(PUSH_URL);
 
-    const body = JSON.parse(captured.init?.body as string) as Task;
-    expect(body.kind).toBe("task");
-    expect(body.id).toBe("task-1");
-    expect(body.status.state).toBe("completed");
-    expect(body.status.message?.parts?.[0]).toMatchObject({
-      kind: "text",
-      text: "the answer"
-    });
+    // The gateway decodes the callback body as a `StreamResponse` envelope.
+    const task = taskOf(captured.init?.body as string);
+    expect(task?.id).toBe("task-1");
+    expect(task?.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+    expect(partsText(task?.status?.message?.parts)).toBe("the answer");
   });
 
   it("POSTs a completed Task with no message when the agent declines to reply", async () => {
@@ -148,8 +156,10 @@ describe("NotifyTaskWorkflow", () => {
     // The callback still fires — the gateway's pending row has to resolve. It
     // just carries nothing to post to Slack.
     expect(fetchSpy).toHaveBeenCalledOnce();
-    expect(cap.completed?.task.status.state).toBe("completed");
-    expect(cap.completed?.task.status.message).toBeUndefined();
+    expect(cap.completed?.task.status?.state).toBe(
+      TaskState.TASK_STATE_COMPLETED
+    );
+    expect(cap.completed?.task.status?.message).toBeUndefined();
 
     const headers = new Headers(captured.init?.headers);
     expect(headers.get("x-a2a-notification-token")).toBe("tok-xyz");
@@ -162,14 +172,17 @@ describe("NotifyTaskWorkflow", () => {
       })
     ).resolves.toBeDefined();
 
-    const body = JSON.parse(captured.init?.body as string) as Task;
-    expect(body.id).toBe("task-1");
-    expect(body.status.state).toBe("completed");
-    expect(body.status.message).toBeUndefined();
+    const task = taskOf(captured.init?.body as string);
+    expect(task?.id).toBe("task-1");
+    expect(task?.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+    expect(task?.status?.message).toBeUndefined();
   });
 
   it("skips the callback when the task was canceled before completion", async () => {
-    const cap: StubCapture = { reply: "the answer", currentState: "canceled" };
+    const cap: StubCapture = {
+      reply: "the answer",
+      currentState: TaskState.TASK_STATE_CANCELED
+    };
     mockAgent(cap);
     const fetchSpy = vi.fn(async () => new Response("ok", { status: 200 }));
     vi.stubGlobal("fetch", fetchSpy);

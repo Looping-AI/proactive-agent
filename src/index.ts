@@ -1,14 +1,17 @@
-import { AGENT_CARD_PATH, type PushNotificationConfig } from "@a2a-js/sdk";
+import { AGENT_CARD_PATH, SendMessageRequest } from "@a2a-js/sdk";
 import {
   DefaultRequestHandler,
-  JsonRpcTransportHandler
+  JsonRpcTransportHandler,
+  validateVersion
 } from "@a2a-js/sdk/server";
+import { RequestMalformedError, toJsonRpcError } from "@a2a-js/sdk/errors";
 import {
   buildBaseCard,
   parsePrivateJwk,
   publicCardJwks,
   signCard
 } from "./a2a/card";
+import { buildCallContext, extensionHeaders } from "./a2a/context";
 import {
   GatewayAuthError,
   bearerToken,
@@ -46,11 +49,82 @@ export { NotifyTaskWorkflow } from "./workflows/notify-task";
 /** Path serving this agent's card-signing public JWKS (the card's `jku`). */
 const JWKS_PATH = "/.well-known/jwks.json";
 
+/** The JSON-RPC method carrying a turn (v1.0 renamed v0.3's `message/send`). */
+const SEND_MESSAGE_METHOD = "SendMessage";
+
 function unauthorized(reason: string): Response {
   return new Response(`unauthorized: ${reason}`, {
     status: 401,
     headers: { "www-authenticate": 'Bearer error="invalid_token"' }
   });
+}
+
+/**
+ * A JSON-RPC error envelope for a failure raised before the SDK handler ran,
+ * echoing the request's `id` so a conformant client can correlate it. Errors are
+ * transported at HTTP 200 per JSON-RPC 2.0, matching what the SDK handler
+ * returns for the failures it maps itself.
+ *
+ * Takes an already-mapped `error` because the mapper has to match the error's
+ * origin: `@a2a-js/sdk/errors` and `@a2a-js/sdk/server` are separately bundled
+ * entry points that each carry their own copy of the error hierarchy, so a
+ * mapper only recognizes errors its own bundle constructed — the other one
+ * fails its `instanceof` check and flattens every semantic error to a generic
+ * internal error. Each call site below picks accordingly.
+ */
+function jsonRpcErrorResponse(
+  body: unknown,
+  error: { code: number; message: string }
+): Response {
+  const id = (body as { id?: string | number | null } | null)?.id ?? null;
+  return Response.json({ jsonrpc: "2.0", id, error });
+}
+
+/**
+ * This agent is async-only: a `SendMessage` must carry a
+ * `taskPushNotificationConfig` (webhook + token) so the reply can be delivered
+ * out of band. Returns the reason a request fails that contract, or `undefined`
+ * when it holds. (Other methods carry no config and are always fine.)
+ *
+ * Checked here, before the SDK handler, rather than in the executor: an executor
+ * throw is turned into a `failed` Task, which a client reads as an accepted turn
+ * that never calls back. A rejected send has to surface as a JSON-RPC error.
+ */
+function pushConfigError(rpcBody: {
+  method?: string;
+  params?: unknown;
+}): string | undefined {
+  if (rpcBody.method !== SEND_MESSAGE_METHOD) return undefined;
+
+  // Decode through the generated codec rather than reading the raw body: the
+  // wire form is protobuf-JSON, so this is what normalizes field naming and
+  // oneof shapes into the typed request the SDK handler will also see.
+  let params: SendMessageRequest;
+  try {
+    params = SendMessageRequest.fromJSON(rpcBody.params);
+  } catch (err) {
+    return `params are not a valid SendMessageRequest: ${(err as Error).message}`;
+  }
+
+  const pushConfig = params.configuration?.taskPushNotificationConfig;
+  if (!pushConfig?.url) {
+    return (
+      "configuration.taskPushNotificationConfig.url is required: this agent " +
+      "replies asynchronously via push notification (A2A §13.2)"
+    );
+  }
+  if (!pushConfig.token) {
+    return (
+      "configuration.taskPushNotificationConfig.token is required: the gateway " +
+      "uses it to correlate the callback to the pending task (A2A §13.2)"
+    );
+  }
+  try {
+    new URL(pushConfig.url);
+  } catch {
+    return `configuration.taskPushNotificationConfig.url is not a valid URL: ${pushConfig.url}`;
+  }
+  return undefined;
 }
 
 export default {
@@ -66,7 +140,8 @@ export default {
       });
     }
 
-    // (2) Signed AgentCard discovery.
+    // (2) Signed AgentCard discovery. `signCard` returns the protobuf-JSON
+    // encoding — the exact document the signature is computed over.
     if (request.method === "GET" && url.pathname.endsWith(AGENT_CARD_PATH)) {
       const card = await signCard(buildBaseCard(origin), {
         privateJwk,
@@ -101,62 +176,58 @@ export default {
         });
       }
 
-      const body = await request.json();
-      const rpcBody = body as {
-        id?: string | number | null;
+      const body = await request.json<string | Record<string, unknown>>();
+      // `typeof null === "object"`, so the null check is load-bearing: a body of
+      // literal `null` is valid JSON and would otherwise make `rpcBody` null,
+      // throwing on the property reads below instead of reaching the SDK
+      // handler, which maps it to the same -32602 that `[]` or a string gets.
+      const rpcBody = (
+        typeof body === "object" && body !== null ? body : {}
+      ) as {
         method?: string;
-        params?: {
-          configuration?: { pushNotificationConfig?: PushNotificationConfig };
-        };
+        params?: unknown;
       };
+      const card = buildBaseCard(origin);
+      const context = buildCallContext(request, identity);
 
-      // This agent is async-only: a `message/send` must carry a
-      // `pushNotificationConfig` (webhook + token) so the reply can be delivered
-      // out of band. Reject a synchronous send up front — there is nowhere to
-      // notify otherwise. (`tasks/*` and discovery methods carry no config.)
-      const pushConfig = rpcBody.params?.configuration?.pushNotificationConfig;
-      if (rpcBody.method === "message/send") {
-        let pushConfigError: string | undefined;
-        if (!pushConfig?.url) {
-          pushConfigError =
-            "pushNotificationConfig.url is required: this agent " +
-            "replies asynchronously via push notification (A2A §13.2)";
-        } else if (!pushConfig.token) {
-          pushConfigError =
-            "pushNotificationConfig.token is required: the gateway uses it " +
-            "to correlate the callback to the pending task (A2A §13.2)";
-        } else {
-          try {
-            new URL(pushConfig.url);
-          } catch {
-            pushConfigError = `pushNotificationConfig.url is not a valid URL: ${pushConfig.url}`;
-          }
-        }
-        if (pushConfigError) {
-          return Response.json({
-            jsonrpc: "2.0",
-            id: rpcBody.id ?? null,
-            error: { code: -32602, message: pushConfigError }
-          });
-        }
+      // v1.0 negotiates the protocol version per request via the `A2A-Version`
+      // header, and the SDK leaves enforcement to the transport binding (its
+      // Express handlers do it; this Worker is the equivalent seam). An absent
+      // header is treated as `0.3` by the SDK, which our v1.0-only card does
+      // not advertise — so a legacy caller is rejected here rather than
+      // silently mis-served.
+      try {
+        validateVersion(context.requestedVersion, card, "JSONRPC");
+      } catch (err) {
+        // Thrown by the server bundle — map it with the server bundle's mapper.
+        return jsonRpcErrorResponse(
+          body,
+          JsonRpcTransportHandler.mapToJSONRPCError(err)
+        );
+      }
+
+      const contractError = pushConfigError(rpcBody);
+      if (contractError) {
+        // Constructed here from the errors bundle — map it with that bundle's.
+        return jsonRpcErrorResponse(
+          body,
+          toJsonRpcError(new RequestMalformedError(contractError))
+        );
       }
 
       const handler = new DefaultRequestHandler(
-        buildBaseCard(origin),
+        card,
         new DurableTaskStore(identity),
-        new A2AExecutor(identity, {
-          pushConfig,
-          jku: `${origin}${JWKS_PATH}`
-        })
+        new A2AExecutor(identity, `${origin}${JWKS_PATH}`)
       );
       const rpc = new JsonRpcTransportHandler(handler);
-      const result = await rpc.handle(body);
+      const result = await rpc.handle(body, context);
 
       // We don't advertise streaming; reject async generators outright.
-      if (Symbol.asyncIterator in (result as object)) {
+      if (Symbol.asyncIterator in result) {
         return new Response("streaming not supported", { status: 501 });
       }
-      return Response.json(result);
+      return Response.json(result, { headers: extensionHeaders(context) });
     }
 
     return new Response("not found", { status: 404 });

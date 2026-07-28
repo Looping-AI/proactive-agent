@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { importJWK, jwtVerify, decodeProtectedHeader } from "jose";
-import type { Task } from "@a2a-js/sdk";
+import { Role, StreamResponse, TaskState } from "@a2a-js/sdk";
 import {
   buildSubmittedTask,
   buildCompletedTask,
@@ -10,6 +10,7 @@ import {
   postNotification,
   NOTIFICATION_TOKEN_HEADER
 } from "@/a2a/notify";
+import { partsText } from "@/a2a/parts";
 import { TEST_AGENT_PRIVATE_JWK } from "../fixtures";
 
 const JKU = "https://agent.example.com/.well-known/jwks.json";
@@ -24,26 +25,18 @@ async function agentPublicKey() {
 describe("buildSubmittedTask", () => {
   it("is a submitted Task with the given id + contextId", () => {
     const task = buildSubmittedTask("task-1", "ctx-1");
-    expect(task.kind).toBe("task");
     expect(task.id).toBe("task-1");
     expect(task.contextId).toBe("ctx-1");
-    expect(task.status.state).toBe("submitted");
+    expect(task.status.state).toBe(TaskState.TASK_STATE_SUBMITTED);
   });
 });
 
 describe("buildCompletedTask", () => {
   it("is a completed Task carrying the reply in status.message (where the gateway reads it)", () => {
     const task = buildCompletedTask("task-1", "ctx-1", "the answer");
-    expect(task.status.state).toBe("completed");
-    const parts = task.status.message?.parts ?? [];
-    const text = parts
-      .filter(
-        (p): p is Extract<typeof p, { kind: "text" }> => p.kind === "text"
-      )
-      .map((p) => p.text)
-      .join("");
-    expect(text).toBe("the answer");
-    expect(task.status.message?.role).toBe("agent");
+    expect(task.status.state).toBe(TaskState.TASK_STATE_COMPLETED);
+    expect(partsText(task.status.message?.parts)).toBe("the answer");
+    expect(task.status.message?.role).toBe(Role.ROLE_AGENT);
   });
 
   it("uses a deterministic ${taskId}:final messageId (stable across notify-step retries)", () => {
@@ -57,38 +50,30 @@ describe("buildCompletedTask", () => {
 describe("buildNoReplyCompletedTask", () => {
   it("is a completed Task with no message at all (nothing for the gateway to post)", () => {
     const task = buildNoReplyCompletedTask("task-1", "ctx-1");
-    expect(task.kind).toBe("task");
     expect(task.id).toBe("task-1");
     expect(task.contextId).toBe("ctx-1");
-    expect(task.status.state).toBe("completed");
+    expect(task.status.state).toBe(TaskState.TASK_STATE_COMPLETED);
     expect(task.status.message).toBeUndefined();
   });
 
-  it("survives the JSON round-trip to the gateway with no message key", () => {
-    const wire = JSON.parse(
-      JSON.stringify(buildNoReplyCompletedTask("task-1", "ctx-1"))
-    ) as Task;
-    expect(wire.status.state).toBe("completed");
-    expect("message" in wire.status).toBe(false);
+  it("survives the wire encoding to the gateway with no message key", () => {
+    const wire = StreamResponse.toJSON({
+      payload: { $case: "task", value: buildNoReplyCompletedTask("t-1", "c-1") }
+    }) as { task: { status: Record<string, unknown> } };
+    expect(wire.task.status.state).toBe("TASK_STATE_COMPLETED");
+    expect("message" in wire.task.status).toBe(false);
   });
 });
 
 describe("buildWorkingTask", () => {
   it("is a working Task carrying the given intermediate text + messageId", () => {
     const task = buildWorkingTask("task-1", "ctx-1", "progress…", 0);
-    expect(task.status.state).toBe("working");
+    expect(task.status.state).toBe(TaskState.TASK_STATE_WORKING);
     expect(task.id).toBe("task-1");
     expect(task.contextId).toBe("ctx-1");
-    expect(task.status.message?.role).toBe("agent");
+    expect(task.status.message?.role).toBe(Role.ROLE_AGENT);
     expect(task.status.message?.messageId).toBe("task-1:0");
-    const parts = task.status.message?.parts ?? [];
-    const text = parts
-      .filter(
-        (p): p is Extract<typeof p, { kind: "text" }> => p.kind === "text"
-      )
-      .map((p) => p.text)
-      .join("");
-    expect(text).toBe("progress…");
+    expect(partsText(task.status.message?.parts)).toBe("progress…");
   });
 });
 
@@ -130,7 +115,7 @@ describe("signCallbackJwt", () => {
 describe("postNotification", () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it("POSTs the Task with the token header and Bearer JWT", async () => {
+  it("POSTs a StreamResponse envelope with the token header and Bearer JWT", async () => {
     const captured: { url?: string; init?: RequestInit } = {};
     vi.stubGlobal(
       "fetch",
@@ -141,8 +126,12 @@ describe("postNotification", () => {
       })
     );
 
-    const task: Task = buildCompletedTask("task-1", "ctx-1", "hi");
-    const res = await postNotification(AUD, "tok-123", "jwt-abc", task);
+    const res = await postNotification(
+      AUD,
+      "tok-123",
+      "jwt-abc",
+      buildCompletedTask("task-1", "ctx-1", "hi")
+    );
 
     expect(res.status).toBe(200);
     expect(captured.url).toBe(AUD);
@@ -150,7 +139,18 @@ describe("postNotification", () => {
     const headers = new Headers(captured.init?.headers);
     expect(headers.get(NOTIFICATION_TOKEN_HEADER)).toBe("tok-123");
     expect(headers.get("authorization")).toBe("Bearer jwt-abc");
-    expect(headers.get("content-type")).toBe("application/json");
-    expect(JSON.parse(captured.init?.body as string).id).toBe("task-1");
+    // v1.0 push notifications carry the StreamResponse envelope, not a bare Task.
+    expect(headers.get("content-type")).toBe("application/a2a+json");
+
+    // The gateway decodes the body with `StreamResponse.fromJSON`; do the same.
+    const envelope = StreamResponse.fromJSON(
+      JSON.parse(captured.init?.body as string)
+    );
+    expect(envelope.payload?.$case).toBe("task");
+    const task =
+      envelope.payload?.$case === "task" ? envelope.payload.value : undefined;
+    expect(task?.id).toBe("task-1");
+    expect(task?.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+    expect(partsText(task?.status?.message?.parts)).toBe("hi");
   });
 });

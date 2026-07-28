@@ -1,12 +1,15 @@
-import { MockLanguageModelV3 } from "ai/test";
+import { MockLanguageModelV4 } from "ai/test";
 
 /**
  * Test doubles for the LLM. Lets the tool-loop / executor specs run the real
  * `generateText` machinery (tool execution, multi-step, fallback) against a
  * scripted model with no network or `AI` binding.
+ *
+ * `v4` is the spec version `workers-ai-provider` implements, so the specs drive
+ * the same code path as production rather than the SDK's v3 compatibility shim.
  */
 
-/** Zeroed usage block satisfying the LanguageModelV3 result shape. */
+/** Zeroed usage block satisfying the LanguageModelV4 result shape. */
 const USAGE = {
   inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
   outputTokens: { total: 0, text: 0, reasoning: 0 }
@@ -61,13 +64,13 @@ function stepResult(step: MockStep) {
 
 /**
  * A mock model that returns each step in sequence — one per `generateText` call.
- * Uses the function form (with our own counter) rather than the array form, whose
- * call-count indexing is off by one in this SDK version. Extra calls repeat the
- * last step.
+ * Uses the function form (with our own counter) rather than the array form so a
+ * call past the end repeats the last step; the array form would hand back
+ * `undefined` and blow up inside the SDK.
  */
-export function mockModel(...steps: MockStep[]): MockLanguageModelV3 {
+export function mockModel(...steps: MockStep[]): MockLanguageModelV4 {
   let i = 0;
-  return new MockLanguageModelV3({
+  return new MockLanguageModelV4({
     doGenerate: async () => stepResult(steps[Math.min(i++, steps.length - 1)])
   });
 }
@@ -85,8 +88,8 @@ export interface RecordedCall {
  * **already-`activeTools`-filtered** toolset and the (possibly `prepareStep`-
  * overridden) prompt, so this is how per-step gating is asserted directly.
  */
-export function recordCalls(model: MockLanguageModelV3): {
-  model: MockLanguageModelV3;
+export function recordCalls(model: MockLanguageModelV4): {
+  model: MockLanguageModelV4;
   calls: RecordedCall[];
 } {
   const calls: RecordedCall[] = [];

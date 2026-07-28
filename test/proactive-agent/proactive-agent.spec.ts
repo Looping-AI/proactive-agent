@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { runInDurableObject } from "cloudflare:test";
 import type { Schedule } from "agents";
+import { TaskState } from "@a2a-js/sdk";
 import { sessionText } from "@/agent/history";
+import { agentTextMessage, partsText } from "@/a2a/parts";
 import { freshStub } from "../helpers/do";
 
 /**
@@ -71,8 +73,7 @@ describe("ProactiveAgent — async task state (real SQLite)", () => {
         contextId: "c-1"
       })
     );
-    expect(first.kind).toBe("task");
-    expect(first.status.state).toBe("submitted");
+    expect(first.status.state).toBe(TaskState.TASK_STATE_SUBMITTED);
     expect(first.id).toBe("t-1");
 
     // A dispatch retry re-sends the same messageId with a fresh SDK taskId — the
@@ -94,27 +95,29 @@ describe("ProactiveAgent — async task state (real SQLite)", () => {
     );
     await runInDurableObject(stub, (instance) =>
       instance.completeTask({
-        kind: "task",
         id: "t-9",
         contextId: "c-2",
         status: {
-          state: "completed",
-          message: {
-            kind: "message",
-            role: "agent",
+          state: TaskState.TASK_STATE_COMPLETED,
+          timestamp: new Date().toISOString(),
+          message: agentTextMessage({
             messageId: "reply-1",
-            parts: [{ kind: "text", text: "done" }],
-            contextId: "c-2"
-          }
-        }
+            text: "done",
+            contextId: "c-2",
+            taskId: "t-9"
+          })
+        },
+        artifacts: [],
+        history: [],
+        metadata: undefined
       })
     );
 
     const loaded = await runInDurableObject(stub, (instance) =>
       instance.getTask("t-9")
     );
-    expect(loaded?.status.state).toBe("completed");
-    expect(loaded?.status.message?.parts?.[0]).toMatchObject({ text: "done" });
+    expect(loaded?.status.state).toBe(TaskState.TASK_STATE_COMPLETED);
+    expect(partsText(loaded?.status.message?.parts)).toBe("done");
   });
 
   it("cancelTask flips a pending task to canceled", async () => {
@@ -125,11 +128,11 @@ describe("ProactiveAgent — async task state (real SQLite)", () => {
     const canceled = await runInDurableObject(stub, (instance) =>
       instance.cancelTask("t-3")
     );
-    expect(canceled?.status.state).toBe("canceled");
+    expect(canceled?.status.state).toBe(TaskState.TASK_STATE_CANCELED);
     const loaded = await runInDurableObject(stub, (instance) =>
       instance.getTask("t-3")
     );
-    expect(loaded?.status.state).toBe("canceled");
+    expect(loaded?.status.state).toBe(TaskState.TASK_STATE_CANCELED);
   });
 
   it("getTask returns null for an unknown task", async () => {

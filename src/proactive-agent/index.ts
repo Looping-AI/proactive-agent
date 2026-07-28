@@ -3,6 +3,7 @@ import { env } from "cloudflare:workers";
 import type { Task } from "@a2a-js/sdk";
 import type { GatewayIdentity } from "@/a2a/verify";
 import type { PlainTask } from "@/a2a/task";
+import type { TaskListQuery } from "@/db/models/tasks";
 import { parsePrivateJwk } from "@/a2a/card";
 import {
   buildWorkingTask,
@@ -246,6 +247,12 @@ export class ProactiveAgent extends Agent<Env> {
 
   async getTask(taskId: string): Promise<PlainTask | null> {
     return this.db.tasks.get(taskId);
+  }
+
+  async listTasks(
+    query: TaskListQuery
+  ): Promise<{ tasks: PlainTask[]; totalSize: number }> {
+    return this.db.tasks.list(query);
   }
 
   async saveTask(task: Task): Promise<void> {
