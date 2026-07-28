@@ -50,7 +50,7 @@ describe("ProactiveAgent — Session persistence (real SQLite)", () => {
     vi.stubGlobal("fetch", fetchSpy);
 
     const stub = freshStub("push-ctx");
-    const reply = await stub.converse("hello", IDENTITY, {
+    const outcome = await stub.converse("hello", IDENTITY, {
       taskId: "t-push",
       contextId: "c-push",
       pushUrl: "https://gateway.test/a2a/notifications",
@@ -58,7 +58,10 @@ describe("ProactiveAgent — Session persistence (real SQLite)", () => {
       jku: "https://agent.test/.well-known/jwks.json"
     });
 
-    expect(typeof reply).toBe("string");
+    // An unavailable AI binding is a non-transient failure, so the turn reports
+    // `failed` — the workflow turns that into a `failed` Task rather than a
+    // `completed` one carrying an apology.
+    expect(outcome.kind).toBe("failed");
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

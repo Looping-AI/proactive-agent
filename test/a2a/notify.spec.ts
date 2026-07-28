@@ -4,6 +4,7 @@ import { Role, StreamResponse, TaskState } from "@a2a-js/sdk";
 import {
   buildSubmittedTask,
   buildCompletedTask,
+  buildFailedTask,
   buildNoReplyCompletedTask,
   buildWorkingTask,
   signCallbackJwt,
@@ -62,6 +63,40 @@ describe("buildNoReplyCompletedTask", () => {
     }) as { task: { status: Record<string, unknown> } };
     expect(wire.task.status.state).toBe("TASK_STATE_COMPLETED");
     expect("message" in wire.task.status).toBe(false);
+  });
+});
+
+describe("buildFailedTask", () => {
+  it("is a failed Task carrying user-safe text in status.message", () => {
+    // A2A v1.0 has no structured task error, so the state is the failure signal
+    // and status.message is the only place to explain.
+    const task = buildFailedTask("task-1", "ctx-1", "Couldn't handle that.");
+    expect(task.id).toBe("task-1");
+    expect(task.contextId).toBe("ctx-1");
+    expect(task.status.state).toBe(TaskState.TASK_STATE_FAILED);
+    expect(task.status.message?.role).toBe(Role.ROLE_AGENT);
+    expect(partsText(task.status.message?.parts)).toBe("Couldn't handle that.");
+  });
+
+  it("shares the deterministic ${taskId}:final messageId with the completed builder", () => {
+    // A Task terminates exactly once and the two states are mutually exclusive,
+    // so only one is ever built — reusing the key keeps the gateway's dedupe
+    // correct across notify retries either way.
+    const failed = buildFailedTask("task-1", "ctx-1", "nope");
+    expect(failed.status.message?.messageId).toBe("task-1:final");
+    expect(failed.status.message?.messageId).toBe(
+      buildCompletedTask("task-1", "ctx-1", "yep").status.message?.messageId
+    );
+  });
+
+  it("survives the wire encoding to the gateway as TASK_STATE_FAILED", () => {
+    const wire = StreamResponse.toJSON({
+      payload: {
+        $case: "task",
+        value: buildFailedTask("t-1", "c-1", "Couldn't handle that.")
+      }
+    }) as { task: { status: Record<string, unknown> } };
+    expect(wire.task.status.state).toBe("TASK_STATE_FAILED");
   });
 });
 

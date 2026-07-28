@@ -15,7 +15,7 @@ import { createModelPair, embedTexts, type ModelPair } from "@/agent/model";
 import { callerContext, soulPrompt } from "@/agent/prompt";
 import { buildTools } from "@/agent/tools";
 import { archiveMessages } from "@/agent/recall";
-import { runTurn } from "@/agent/loop";
+import { runTurn, type TurnOutcome } from "@/agent/loop";
 import { buildAgentSession, type SessionLike } from "@/agent/session";
 import {
   COMPACT_AFTER_TOKENS,
@@ -43,10 +43,15 @@ export interface TurnPushContext {
   jku: string;
 }
 
-/** Reply the DO returns when an unexpected (non-transient) failure aborts a turn. */
+/**
+ * Text the DO returns when an unexpected (non-transient) failure aborts a turn.
+ * Deliberately terse: it rides on a `failed` Task, and the gateway already
+ * prefixes that with "⚠️ *Agent …* (failed):" — so repeating "sorry, something
+ * broke" here would just say it twice.
+ */
 const UNEXPECTED_REPLY =
-  "Sorry, I hit an unexpected error handling that request. Please try again, " +
-  "and check the agent's logs if it keeps happening.";
+  "Couldn't handle that request. Please try again — check the agent's logs " +
+  "if it keeps happening.";
 
 /**
  * The agent runtime as a Durable Object: one instance per calling gateway-agent
@@ -124,41 +129,43 @@ export class ProactiveAgent extends Agent<Env> {
   }
 
   /**
-   * Answer one turn for this caller and return the reply text, or **`null` when
-   * the agent deliberately chose not to reply** — it called the `no_reply` tool
-   * (see {@link file://../agent/loop.ts}). The workflow turns that into a
-   * `completed` Task carrying no message. Runs the Workers-AI tool loop over the
+   * Answer one turn for this caller and return how it ended: a reply to deliver,
+   * a deliberate {@link TurnOutcome} `no_reply` (it called the `no_reply` tool —
+   * see {@link file://../agent/loop.ts}), or `failed`. The workflow maps those
+   * onto the three terminal Task shapes. Runs the Workers-AI tool loop over the
    * continuous Session (append → generate → persist).
    *
-   * The loop's richer {@link TurnOutcome} union is collapsed to `string | null`
-   * here on purpose, and should stay collapsed: DO RPC intersects every *object*
-   * return with `Disposable`, whose symbol key then fails the
-   * `Rpc.Serializable` constraint on the workflow's `step.do(...)`. `string` and
-   * `null` are plain scalars, so they cross both the DO and the Workflow-step
-   * boundaries untouched — the same reason {@link getTask} returns
-   * `PlainTask | null`.
+   * The union is returned whole rather than collapsed to a scalar. The
+   * constraint that used to force a collapse is narrower than it looks: DO RPC
+   * intersects every *object* return with `Disposable`, whose symbol key fails
+   * the `Rpc.Serializable` bound — but that bound applies to what a
+   * `step.do(...)` **returns**, not to what an RPC hands back inside one. The
+   * workflow therefore projects this union onto a fresh object literal within
+   * its `generate` step, which is clean. (The `complete` step already relies on
+   * the same thing: it reads a `PlainTask` from {@link getTask} and returns a
+   * `boolean`.)
    *
-   * The turn loop {@link runTurn} never throws — transient/unexpected failures
-   * resolve to a friendly reply — so this method rejects only on a genuine
+   * The turn loop {@link runTurn} never throws — it reports failure as `failed`
+   * rather than rejecting — so this method rejects only on a genuine
    * RPC/transport fault, keeping the Worker-side caller trivial.
    *
    * When `push` is supplied, intermediate assistant content (text emitted on a
    * step that also makes tool calls) is streamed live to the gateway as `working`
    * callbacks — best-effort, so a failed progress post never fails the turn. The
-   * returned string is the terminal reply, delivered separately as the durable
-   * `completed` callback by the workflow.
+   * returned outcome is the terminal one, delivered separately as the durable
+   * terminal callback by the workflow.
    */
   async converse(
     text: string,
     identity: GatewayIdentity,
     push?: TurnPushContext
-  ): Promise<string | null> {
+  ): Promise<TurnOutcome> {
     const session = this.getSession(identity);
     // Gate the `recall` tool on "has compacted at least once" — nothing is
     // archived (and the tool would only return empties) before the first
     // compaction.
     const hasArchive = (await session.getCompactions()).length > 0;
-    const outcome = await runTurn({
+    return runTurn({
       session,
       text,
       systemSuffix: callerContext(identity),
@@ -175,7 +182,6 @@ export class ProactiveAgent extends Agent<Env> {
       unexpectedReply: UNEXPECTED_REPLY,
       onContent: push ? this.streamWorking(push) : undefined
     });
-    return outcome.kind === "no_reply" ? null : outcome.text;
   }
 
   /**

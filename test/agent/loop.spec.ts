@@ -230,7 +230,10 @@ describe("runTurn — resilience", () => {
     expect(outcome).toEqual({ kind: "reply", text: TRANSIENT_REPLY });
   });
 
-  it("returns the unexpected-error reply on a non-transient failure", async () => {
+  it("fails the turn on a non-transient failure, rather than replying", async () => {
+    // `failed`, not `reply`: the terminal Task state is the only signal the
+    // gateway has that this turn broke — A2A v1.0 carries no task-level error.
+    // The two transient tests above are the guard that they stay `reply`.
     const outcome = await runPair(
       modelPair(
         () => {
@@ -241,7 +244,7 @@ describe("runTurn — resilience", () => {
         }
       )
     );
-    expect(outcome).toEqual({ kind: "reply", text: UNEXPECTED_REPLY });
+    expect(outcome).toEqual({ kind: "failed", text: UNEXPECTED_REPLY });
   });
 });
 

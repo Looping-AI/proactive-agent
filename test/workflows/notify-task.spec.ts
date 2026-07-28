@@ -4,6 +4,7 @@ import { env } from "cloudflare:workers";
 import type { WorkflowStep } from "cloudflare:workers";
 import { StreamResponse, TaskState, type Task } from "@a2a-js/sdk";
 import type { ProactiveAgent } from "@/proactive-agent";
+import type { TurnOutcome } from "@/agent/loop";
 import { partsText } from "@/a2a/parts";
 import { runNotifyTask, type NotifyTaskParams } from "@/workflows/notify-task";
 import {
@@ -19,8 +20,8 @@ interface StubCapture {
   working?: string;
   converse?: { text: string; identity: unknown; push: unknown };
   completed?: { task: Task };
-  /** What `converse` resolves to — `null` means the agent stayed silent. */
-  reply: string | null;
+  /** What `converse` resolves to — how the turn ended. */
+  outcome: TurnOutcome;
   currentState?: TaskState;
 }
 
@@ -66,7 +67,7 @@ function mockAgent(cap: StubCapture) {
     }),
     converse: vi.fn(async (text: string, identity: unknown, push: unknown) => {
       cap.converse = { text, identity, push };
-      return cap.reply;
+      return cap.outcome;
     }),
     getTask: vi.fn(async (): Promise<Task | null> =>
       cap.currentState
@@ -88,7 +89,9 @@ afterEach(() => {
 
 describe("NotifyTaskWorkflow", () => {
   it("generates the reply and POSTs a signed completed-Task callback to the gateway", async () => {
-    const cap: StubCapture = { reply: "the answer" };
+    const cap: StubCapture = {
+      outcome: { kind: "reply", text: "the answer" }
+    };
     mockAgent(cap);
 
     const captured: { url?: string; init?: RequestInit } = {};
@@ -141,7 +144,7 @@ describe("NotifyTaskWorkflow", () => {
   });
 
   it("POSTs a completed Task with no message when the agent declines to reply", async () => {
-    const cap: StubCapture = { reply: null };
+    const cap: StubCapture = { outcome: { kind: "no_reply" } };
     mockAgent(cap);
 
     const captured: { init?: RequestInit } = {};
@@ -178,9 +181,43 @@ describe("NotifyTaskWorkflow", () => {
     expect(task?.status?.message).toBeUndefined();
   });
 
+  it("POSTs a failed Task when the turn failed, not a completed one", async () => {
+    // The whole point of the change: A2A v1.0 gives a task no structured error,
+    // so the terminal state is the only thing that tells the gateway this turn
+    // broke. A `completed` Task carrying an apology is indistinguishable from a
+    // real answer.
+    const cap: StubCapture = {
+      outcome: { kind: "failed", text: "Couldn't handle that request." }
+    };
+    mockAgent(cap);
+
+    const captured: { init?: RequestInit } = {};
+    const fetchSpy = vi.fn(async (_url: string, init?: RequestInit) => {
+      captured.init = init;
+      return new Response("ok", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+
+    await runNotifyTask(params(), inlineStep);
+
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(cap.completed?.task.status?.state).toBe(TaskState.TASK_STATE_FAILED);
+
+    const task = taskOf(captured.init?.body as string);
+    expect(task?.id).toBe("task-1");
+    expect(task?.status?.state).toBe(TaskState.TASK_STATE_FAILED);
+    // The text still rides along — it is the only place a failing agent can
+    // explain itself.
+    expect(partsText(task?.status?.message?.parts)).toBe(
+      "Couldn't handle that request."
+    );
+    // Same dedupe key as the completed builder: a task terminates exactly once.
+    expect(task?.status?.message?.messageId).toBe("task-1:final");
+  });
+
   it("skips the callback when the task was canceled before completion", async () => {
     const cap: StubCapture = {
-      reply: "the answer",
+      outcome: { kind: "reply", text: "the answer" },
       currentState: TaskState.TASK_STATE_CANCELED
     };
     mockAgent(cap);
