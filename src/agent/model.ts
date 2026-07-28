@@ -6,7 +6,8 @@ import {
   AI_GATEWAY_ID,
   CHAT_MODEL_ID,
   CHAT_FALLBACK_MODEL_ID,
-  EMBEDDING_MODEL_ID
+  EMBEDDING_MODEL_ID,
+  TRIAGE_MODEL_ID
 } from "@/config";
 
 // Lazily construct the provider on first use rather than at module load.
@@ -33,6 +34,15 @@ export function fallbackChatModel(): LanguageModel {
 }
 
 /**
+ * Small, fast model backing the pre-turn triage classifier. It has no fallback:
+ * triage fails *open* (see {@link file://./triage.ts}), so a second attempt on
+ * another model would only add latency to a turn that is about to run anyway.
+ */
+export function triageModel(): LanguageModel {
+  return workersai()(TRIAGE_MODEL_ID);
+}
+
+/**
  * Embed a batch of texts for episodic recall. Uses the same Workers-AI + AI
  * Gateway path as the chat models so embeddings get the same gateway
  * observability/caching. The output dimension must match the Vectorize index.
@@ -54,26 +64,37 @@ export async function embedTexts(texts: string[]): Promise<number[][]> {
 export interface ModelOverrides {
   model?: LanguageModel; // test override for the primary
   fallbackModel?: LanguageModel; // test override for the fallback
+  /**
+   * Test override for the triage classifier. Unlike `fallbackModel` this does
+   * *not* fall back to `model`: a spec that scripts the chat model must not have
+   * those steps silently consumed by the triage call in front of it.
+   */
+  triageModel?: LanguageModel;
 }
 
-/** The primary/fallback models (lazily memoized) plus their ids for logging. */
+/** The primary/fallback/triage models (lazily memoized) plus their ids for logging. */
 export interface ModelPair {
   primary: () => LanguageModel;
   fallback: () => LanguageModel;
+  triage: () => LanguageModel;
   primaryId: () => string;
   fallbackId: () => string;
+  triageId: () => string;
 }
 
-/** Lazily build + memoize the primary/fallback model pair (overridable in tests). */
+/** Lazily build + memoize the model trio (overridable in tests). */
 export function createModelPair(overrides: ModelOverrides = {}): ModelPair {
   let primary: LanguageModel | undefined;
   let fallback: LanguageModel | undefined;
+  let triage: LanguageModel | undefined;
   return {
     primary: () => (primary ??= overrides.model ?? chatModel()),
     fallback: () =>
       (fallback ??=
         overrides.fallbackModel ?? overrides.model ?? fallbackChatModel()),
+    triage: () => (triage ??= overrides.triageModel ?? triageModel()),
     primaryId: () => CHAT_MODEL_ID,
-    fallbackId: () => CHAT_FALLBACK_MODEL_ID
+    fallbackId: () => CHAT_FALLBACK_MODEL_ID,
+    triageId: () => TRIAGE_MODEL_ID
   };
 }

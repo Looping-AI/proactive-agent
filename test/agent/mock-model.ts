@@ -75,6 +75,50 @@ export function mockModel(...steps: MockStep[]): MockLanguageModelV4 {
   });
 }
 
+/**
+ * A mock model for `generateObject` calls: returns `value` serialized as the
+ * single text part of a `stop` step, which is what the SDK parses the object out
+ * of. Pass a raw string to simulate output that does not parse.
+ *
+ * Kept separate from {@link mockModel} because the two are scripted differently —
+ * steps and tool calls there, one JSON payload here — and because a spec that
+ * scripts the chat model must be able to hand the triage call its own model
+ * without those steps being consumed by it.
+ */
+export function mockObjectModel(value: unknown): MockLanguageModelV4 {
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return new MockLanguageModelV4({
+    doGenerate: async () => ({
+      content: [{ type: "text" as const, text }],
+      finishReason: { unified: "stop" as const, raw: undefined },
+      usage: USAGE,
+      warnings: []
+    })
+  });
+}
+
+/** A triage model that always votes to reply — the default for specs about the loop. */
+export function mockTriageReply(): MockLanguageModelV4 {
+  return mockObjectModel({
+    for_other_people: false,
+    for_another_agent: false,
+    can_contribute: true,
+    should_reply: true,
+    reason: "addressed to you"
+  });
+}
+
+/** A triage model that always votes to stay silent. */
+export function mockTriageSilent(): MockLanguageModelV4 {
+  return mockObjectModel({
+    for_other_people: true,
+    for_another_agent: false,
+    can_contribute: false,
+    should_reply: false,
+    reason: "not for you"
+  });
+}
+
 /** What the model was actually handed on one step. */
 export interface RecordedCall {
   /** Tool names the model could see — already filtered by `activeTools`. */

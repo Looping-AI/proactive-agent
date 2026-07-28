@@ -13,7 +13,13 @@ import { createModelPair, type ModelPair } from "@/agent/model";
 import type { SessionLike } from "@/agent/session";
 import { sessionText } from "@/agent/history";
 import { NO_REPLY_TOOL_NAME, noReplyTool } from "@/agent/tools";
-import { mockModel, recordCalls } from "./mock-model";
+import {
+  mockModel,
+  mockObjectModel,
+  mockTriageReply,
+  mockTriageSilent,
+  recordCalls
+} from "./mock-model";
 
 /** Minimal real tool used to exercise the multi-step tool-call loop. */
 const ECHO_TOOL: ToolSet = {
@@ -64,8 +70,19 @@ class FakeSession implements SessionLike {
   }
 }
 
+/**
+ * Drive a turn. `triageModel` defaults to a model that always votes to reply, so
+ * these specs exercise the chat loop rather than the gate in front of it — the
+ * gate has its own describe block below (and its own file for the classifier).
+ * The default is explicit rather than implicit: without an override the pair
+ * would build the real Workers-AI triage model.
+ */
 function run(
-  models: { model: LanguageModel; fallbackModel?: LanguageModel },
+  models: {
+    model: LanguageModel;
+    fallbackModel?: LanguageModel;
+    triageModel?: LanguageModel;
+  },
   text = "hello",
   extraTools: ToolSet = {}
 ) {
@@ -75,7 +92,7 @@ function run(
     text,
     systemSuffix: CALLER_SUFFIX,
     tools: extraTools,
-    models: createModelPair(models),
+    models: createModelPair({ triageModel: mockTriageReply(), ...models }),
     unexpectedReply: UNEXPECTED_REPLY
   }).then((outcome) => ({ outcome, session }));
 }
@@ -89,13 +106,16 @@ function run(
  */
 function modelPair(
   primary: () => LanguageModel,
-  fallback: () => LanguageModel
+  fallback: () => LanguageModel,
+  triage: () => LanguageModel = mockTriageReply
 ): ModelPair {
   return {
     primary,
     fallback,
+    triage,
     primaryId: () => "primary-model",
-    fallbackId: () => "fallback-model"
+    fallbackId: () => "fallback-model",
+    triageId: () => "triage-model"
   };
 }
 
@@ -162,6 +182,7 @@ describe("runTurn — happy path", () => {
       systemSuffix: CALLER_SUFFIX,
       tools: ECHO_TOOL,
       models: createModelPair({
+        triageModel: mockTriageReply(),
         model: mockModel(
           {
             text: "thinking out loud",
@@ -187,7 +208,10 @@ describe("runTurn — happy path", () => {
       text: "hello",
       systemSuffix: CALLER_SUFFIX,
       tools: {},
-      models: createModelPair({ model: mockModel({ text: "just this" }) }),
+      models: createModelPair({
+        triageModel: mockTriageReply(),
+        model: mockModel({ text: "just this" })
+      }),
       unexpectedReply: UNEXPECTED_REPLY,
       onContent: (text) => {
         streamed.push(text);
@@ -289,6 +313,60 @@ describe("isNoReplyTurn", () => {
   });
 });
 
+describe("runTurn — triage gate", () => {
+  /** Drive a turn with an explicit triage verdict and a chat model that records calls. */
+  function runTriaged(triage: LanguageModel, chatText = "I should not speak") {
+    const { model, calls } = recordCalls(mockModel({ text: chatText }));
+    const session = new FakeSession();
+    return runTurn({
+      session,
+      text: "hey Bob, did you see the deploy?",
+      systemSuffix: CALLER_SUFFIX,
+      tools: NO_REPLY_AND_ECHO,
+      models: modelPair(
+        () => model,
+        () => model,
+        () => triage
+      ),
+      unexpectedReply: UNEXPECTED_REPLY
+    }).then((outcome) => ({ outcome, calls, session }));
+  }
+
+  it("declines without ever invoking the chat model", async () => {
+    const { outcome, calls } = await runTriaged(mockTriageSilent());
+    expect(outcome).toEqual({ kind: "no_reply" });
+    // The whole point of the gate: channel noise never reaches the expensive
+    // model or its tool loop. A `no_reply` reached *through* the chat model would
+    // still pass the outcome assertion above, so this is the load-bearing one.
+    expect(calls).toHaveLength(0);
+  });
+
+  it("still reads the channel into history when it declines", async () => {
+    const { session } = await runTriaged(mockTriageSilent());
+    expect(session.messages.map((m) => m.role)).toEqual(["user"]);
+    expect(sessionText(session.messages[0])).toBe(
+      "hey Bob, did you see the deploy?"
+    );
+  });
+
+  it("runs the turn normally when triage votes to reply", async () => {
+    const { outcome, calls } = await runTriaged(mockTriageReply(), "on it");
+    expect(outcome).toEqual({ kind: "reply", text: "on it" });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("fails open — a broken triage model runs the turn rather than silencing it", async () => {
+    // A wrong reply is noise; a wrong silence is invisible to the person waiting.
+    // So a triage outage must degrade to the old behaviour, never to a mute agent.
+    const { outcome, calls } = await runTriaged(
+      mockObjectModel("not json at all"),
+      "still here"
+    );
+    expect(outcome).toEqual({ kind: "reply", text: "still here" });
+    expect(calls).toHaveLength(1);
+  });
+});
+
 describe("runTurn — no_reply", () => {
   it("declines when the model's first move is no_reply", async () => {
     const { outcome, session } = await run(
@@ -324,6 +402,7 @@ describe("runTurn — no_reply", () => {
       systemSuffix: CALLER_SUFFIX,
       tools: NO_REPLY_AND_ECHO,
       models: createModelPair({
+        triageModel: mockTriageReply(),
         model: mockModel({
           text: "this must never reach Slack",
           toolCall: { toolName: NO_REPLY_TOOL_NAME }
@@ -374,7 +453,7 @@ describe("runTurn — no_reply", () => {
       text: "hello",
       systemSuffix: CALLER_SUFFIX,
       tools: NO_REPLY_AND_ECHO,
-      models: createModelPair({ model }),
+      models: createModelPair({ triageModel: mockTriageReply(), model }),
       unexpectedReply: UNEXPECTED_REPLY,
       onContent: (text) => {
         streamed.push(text);

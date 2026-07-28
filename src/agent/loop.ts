@@ -16,6 +16,7 @@ import {
 } from "./history";
 import { NO_REPLY_GUIDANCE } from "./prompt";
 import { NO_REPLY_TOOL_NAME } from "./tools";
+import { shouldReply } from "./triage";
 import type { SessionLike } from "./session";
 
 export const TRANSIENT_REPLY =
@@ -144,11 +145,17 @@ function buildIntermediateContentHandler(
  * return the final reply text. The inbound text keeps its `<turn>` provenance
  * wrapper verbatim for the model (and Phase-3 recall) to read.
  *
- * May instead resolve to `{ kind: "no_reply" }`: the agent sees every channel
- * message and can call the `no_reply` tool to decline — either straight away or
- * after looking into something — as long as it has not streamed any content yet.
- * The user message is still appended either way, so the agent reads the channel
- * whether or not it answers.
+ * May instead resolve to `{ kind: "no_reply" }`, by either of two routes. The
+ * pre-turn {@link file://./triage.ts triage} gate declines up front, before the
+ * chat model is ever called — that is the fast path for the channel noise the
+ * agent is not part of. Past the gate, the agent can still call the `no_reply`
+ * tool to decline *late* (look something up, then conclude there is nothing worth
+ * adding), as long as it has not streamed any content yet. The two cover
+ * different moments: the gate judges the message, the tool judges what looking
+ * into it turned up.
+ *
+ * The user message is appended before either can fire, so the agent reads the
+ * channel whether or not it answers.
  *
  * **Never throws**: a transient (capacity/timeout) failure resolves to a
  * friendly "try again" message, an unexpected failure to `unexpectedReply`, so
@@ -168,6 +175,16 @@ export async function runTurn(args: RunTurnArgs): Promise<TurnOutcome> {
   try {
     await session.appendMessage(userSessionMessage(text));
     const history = await session.getHistory();
+
+    // Triage before anything expensive is built or called. Deliberately *after*
+    // the append, so a message we decline is still read into history — the agent
+    // follows the channel whether or not it speaks, and the next message's triage
+    // needs this one for context. `shouldReply` fails open, so a triage outage
+    // degrades to the old behaviour (run the turn) rather than to a silent agent.
+    if (!(await shouldReply(models.triage(), history))) {
+      return { kind: "no_reply" };
+    }
+
     const instructions = (await session.refreshSystemPrompt()) + systemSuffix;
     const tools = { ...(await session.tools()), ...extraTools };
     const withoutNoReply = Object.keys(tools).filter(
