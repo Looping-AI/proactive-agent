@@ -244,6 +244,15 @@ describe("POST /a2a", () => {
     expect(error?.message).toMatch(/not a valid URL/);
   });
 
+  it("answers a literal-null body with a JSON-RPC error, not a crash", async () => {
+    // `null` is valid JSON and `typeof null === "object"`, so the pre-handler
+    // contract check used to read `.method` off null and throw a TypeError —
+    // a runtime 500 instead of the envelope every other malformed body gets.
+    const res = await postRpc(null, { key: "custom:1:ada" }, TEST_ENV);
+    expect(res.status).toBe(200);
+    expect((await rpcError(res))?.code).toBe(-32602);
+  });
+
   it("rejects a streaming method with an unsupported-operation JSON-RPC error", async () => {
     // The card advertises `streaming: false`, so the a2a-js handler rejects
     // `SendStreamingMessage` up front with a JSON-RPC error (HTTP 200, -32004).

@@ -177,7 +177,13 @@ export default {
       }
 
       const body = await request.json<string | Record<string, unknown>>();
-      const rpcBody = (typeof body === "object" ? body : {}) as {
+      // `typeof null === "object"`, so the null check is load-bearing: a body of
+      // literal `null` is valid JSON and would otherwise make `rpcBody` null,
+      // throwing on the property reads below instead of reaching the SDK
+      // handler, which maps it to the same -32602 that `[]` or a string gets.
+      const rpcBody = (
+        typeof body === "object" && body !== null ? body : {}
+      ) as {
         method?: string;
         params?: unknown;
       };
