@@ -1,3 +1,7 @@
+**ARCHIVED** 
+
+This repo was superseeded by https://github.com/Looping-AI/looping-starter
+
 # Looping AI Proactive Agent
 
 A complete, deployable **reference custom agent** for
